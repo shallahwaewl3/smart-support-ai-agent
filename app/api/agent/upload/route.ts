@@ -3,6 +3,13 @@ import { generateText } from 'ai';
 import { extractText, getDocumentProxy } from 'unpdf';
 import { store } from '@/lib/store';
 import { indexKnowledgeBase, splitIntoChunks } from '@/lib/rag';
+import {
+  checkRateLimit,
+  getClientIdentifier,
+  getRateLimitConfig,
+  getSessionIdFromRequest,
+  sanitizeSessionId,
+} from '@/lib/rate-limit';
 
 const MAX_FILE_SIZE = 5 * 1024 * 1024; // 5MB
 
@@ -238,6 +245,39 @@ export async function POST(req: Request) {
     const langParam = formData.get('lang');
     const mode = formData.get('mode') === 'replace' ? 'replace' : 'append';
     const targetLang: 'ar' | 'en' = langParam === 'en' ? 'en' : 'ar';
+    const sessionId = req.headers.get('x-session-id')
+      ? getSessionIdFromRequest(req)
+      : sanitizeSessionId(formData.get('sessionId') as string | null);
+
+    // حماية مسار رفع الملفات من الاستهلاك المفرط (Rate Limiting)
+    const cfg = getRateLimitConfig();
+    const rl = checkRateLimit({
+      key: `upload:${getClientIdentifier(req, sessionId)}`,
+      limit: cfg.uploadPerHour,
+      windowMs: cfg.windowMs,
+    });
+
+    if (!rl.allowed) {
+      const mins = Math.max(1, Math.ceil(rl.retryAfterSeconds / 60));
+      return Response.json(
+        {
+          error:
+            targetLang === 'en'
+              ? `Upload limit reached (${cfg.uploadPerHour} files/hour in Live Demo). Please retry in ${mins} min.`
+              : `وصلت للحد الأقصى لرفع الملفات (${cfg.uploadPerHour} ملفات/ساعة في النسخة التجريبية). يرجى المحاولة بعد ${mins} دقيقة.`,
+          errorEn: `Upload limit reached (${cfg.uploadPerHour} files/hour in Live Demo). Please retry in ${mins} min.`,
+          errorAr: `وصلت للحد الأقصى لرفع الملفات (${cfg.uploadPerHour} ملفات/ساعة في النسخة التجريبية). يرجى المحاولة بعد ${mins} دقيقة.`,
+        },
+        {
+          status: 429,
+          headers: {
+            'Retry-After': String(rl.retryAfterSeconds),
+            'X-RateLimit-Limit': String(rl.limit),
+            'X-RateLimit-Remaining': '0',
+          },
+        }
+      );
+    }
 
     if (!file) {
       return Response.json(
@@ -378,8 +418,8 @@ export async function POST(req: Request) {
       }
     }
 
-    // تحديث قاعدة المعرفة باللغتين (العربية والإنجليزية)
-    const currentKbs = await store.getKnowledgeBases();
+    // تحديث قاعدة المعرفة باللغتين داخل الجلسة المعزولة
+    const currentKbs = await store.getKnowledgeBases(sessionId);
     const headerAr = `[مستند مرفوع: ${fileNameAr}]`;
     const headerEn = `[Uploaded Document: ${fileNameEn}]`;
 
@@ -394,26 +434,28 @@ export async function POST(req: Request) {
         : `${currentKbs.knowledgeBaseEn}\n\n${headerEn}\n${extractedEn}`;
 
     await Promise.all([
-      store.updateKnowledgeBase('ar', updatedAr),
-      store.updateKnowledgeBase('en', updatedEn),
+      store.updateKnowledgeBase('ar', updatedAr, sessionId),
+      store.updateKnowledgeBase('en', updatedEn, sessionId),
     ]);
 
-    // فهرسة اللغتين بالتوازي داخل Supabase pgvector
+    // فهرسة اللغتين (في Supabase فقط للجلسة الافتراضية، وحساب المقاطع فوراً للجلسات المعزولة)
     let chunksCountAr = splitIntoChunks(updatedAr).length;
     let chunksCountEn = splitIntoChunks(updatedEn).length;
-    try {
-      [chunksCountAr, chunksCountEn] = await Promise.all([
-        indexKnowledgeBase(updatedAr, 'ar'),
-        indexKnowledgeBase(updatedEn, 'en'),
-      ]);
-    } catch (err) {
-      console.warn(
-        '[Upload RAG] Vector indexing skipped:',
-        (err as Error)?.message?.slice(0, 120)
-      );
+    if (sessionId === 'default') {
+      try {
+        [chunksCountAr, chunksCountEn] = await Promise.all([
+          indexKnowledgeBase(updatedAr, 'ar'),
+          indexKnowledgeBase(updatedEn, 'en'),
+        ]);
+      } catch (err) {
+        console.warn(
+          '[Upload RAG] Vector indexing skipped:',
+          (err as Error)?.message?.slice(0, 120)
+        );
+      }
     }
 
-    const kbs = await store.getKnowledgeBases();
+    const kbs = await store.getKnowledgeBases(sessionId);
 
     return Response.json({
       success: true,

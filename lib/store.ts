@@ -1,4 +1,5 @@
 import { getSupabaseAdmin } from '@/lib/supabase';
+import { sanitizeSessionId } from '@/lib/rate-limit';
 
 export type Order = {
     id: string;
@@ -96,7 +97,6 @@ function formatTime(isoDate?: string | null): string {
 
 export function ensureCleanUtf8(text: string, fallback: string): string {
     if (!text) return fallback;
-    // إذا احتوى النص على حروف PDF معكوسة بصرياً (Arabic Presentation Forms) نعيده للنص السليم
     if (/[\uFB50-\uFDFF\uFE70-\uFEFF]{3,}/.test(text)) {
         return fallback;
     }
@@ -167,120 +167,177 @@ function getInitialState(): PersistedState {
     return {
         knowledgeBaseAr: DEFAULT_KB_AR,
         knowledgeBaseEn: DEFAULT_KB_EN,
-        orders: DEFAULT_ORDERS,
+        orders: DEFAULT_ORDERS.map((o) => ({ ...o })),
         tickets: [],
         appointments: [],
         approvals: [],
     };
 }
 
-let memoryCache: PersistedState | null = null;
+// عزل كامل لكل زائر (Per-Session Sandbox) مع سقف آمن للذاكرة لمنع استهلاك الرام عند دخول عدد كبير من الزوار
+const MAX_CACHED_SESSIONS = 150;
 
-function getDataDirPath(path: typeof import('node:path')): string {
-    return process.env.VERCEL ? '/tmp/.data' : path.join(process.cwd(), '.data');
+const globalForSessions = global as unknown as {
+    sessionStoresV1?: Map<string, PersistedState>;
+};
+
+const sessionCache: Map<string, PersistedState> =
+    globalForSessions.sessionStoresV1 || new Map<string, PersistedState>();
+
+if (process.env.NODE_ENV !== 'production') {
+    globalForSessions.sessionStoresV1 = sessionCache;
 }
 
-// حفظ وقراءة دائمة على القرص الصلب (.data/store.json محلياً أو /tmp/.data على Vercel) لضمان العمل محلياً وأونلاين
-function loadStateFromDisk(): PersistedState {
+function getSessionsDirPath(path: typeof import('node:path')): string {
+    const base = process.env.VERCEL ? '/tmp/.data' : path.join(process.cwd(), '.data');
+    return path.join(base, 'sessions');
+}
+
+function setSessionCache(sessionId: string, state: PersistedState) {
+    if (sessionCache.has(sessionId)) {
+        sessionCache.delete(sessionId);
+    }
+    sessionCache.set(sessionId, state);
+
+    if (sessionCache.size > MAX_CACHED_SESSIONS) {
+        const oldestKey = sessionCache.keys().next().value;
+        if (oldestKey) sessionCache.delete(oldestKey);
+    }
+}
+
+function loadState(rawSessionId = 'default'): PersistedState {
+    const sessionId = sanitizeSessionId(rawSessionId);
     if (typeof window !== 'undefined') return getInitialState();
+
+    const cached = sessionCache.get(sessionId);
+    if (cached) return cached;
+
     try {
         const req = eval('require') as NodeRequire;
         const fs = req('node:fs') as typeof import('node:fs');
         const path = req('node:path') as typeof import('node:path');
-        const filePath = path.join(getDataDirPath(path), 'store.json');
+        const filePath = path.join(getSessionsDirPath(path), `${sessionId}.json`);
+
         if (fs.existsSync(filePath)) {
             const raw = fs.readFileSync(filePath, 'utf8');
             const parsed = JSON.parse(raw) as Partial<PersistedState>;
             const loaded: PersistedState = {
                 knowledgeBaseAr: ensureCleanUtf8(parsed.knowledgeBaseAr || DEFAULT_KB_AR, DEFAULT_KB_AR),
-                knowledgeBaseEn: parsed.knowledgeBaseEn || DEFAULT_KB_EN,
-                orders: Array.isArray(parsed.orders) && parsed.orders.length > 0 ? parsed.orders : DEFAULT_ORDERS,
+                knowledgeBaseEn: ensureCleanUtf8(parsed.knowledgeBaseEn || DEFAULT_KB_EN, DEFAULT_KB_EN),
+                orders:
+                    Array.isArray(parsed.orders) && parsed.orders.length > 0
+                        ? parsed.orders
+                        : DEFAULT_ORDERS.map((o) => ({ ...o })),
                 tickets: Array.isArray(parsed.tickets) ? parsed.tickets : [],
                 appointments: Array.isArray(parsed.appointments) ? parsed.appointments : [],
                 approvals: Array.isArray(parsed.approvals) ? parsed.approvals : [],
             };
-            memoryCache = loaded;
+            setSessionCache(sessionId, loaded);
             return loaded;
         }
     } catch (err) {
-        console.warn('[Store] Failed to load state from disk:', err);
+        console.warn('[Store] Failed to load session state:', err);
     }
-    if (memoryCache) return memoryCache;
-    memoryCache = getInitialState();
-    return memoryCache;
+
+    const fresh = getInitialState();
+    setSessionCache(sessionId, fresh);
+    return fresh;
 }
 
-function saveStateToDisk(state: PersistedState): void {
-    memoryCache = state;
+function saveState(rawSessionId: string, state: PersistedState): void {
+    const sessionId = sanitizeSessionId(rawSessionId);
+    setSessionCache(sessionId, state);
+
     if (typeof window !== 'undefined') return;
     try {
         const req = eval('require') as NodeRequire;
         const fs = req('node:fs') as typeof import('node:fs');
         const path = req('node:path') as typeof import('node:path');
-        const dirPath = getDataDirPath(path);
+        const dirPath = getSessionsDirPath(path);
         if (!fs.existsSync(dirPath)) {
             fs.mkdirSync(dirPath, { recursive: true });
         }
-        const filePath = path.join(dirPath, 'store.json');
+        const filePath = path.join(dirPath, `${sessionId}.json`);
         fs.writeFileSync(filePath, JSON.stringify(state, null, 2), 'utf8');
     } catch (err) {
-        console.warn('[Store] Failed to save state to disk:', err);
+        console.warn('[Store] Failed to save session state:', err);
     }
 }
 
+function shouldSyncToSupabase(sessionId: string): boolean {
+    return sessionId === 'default' || process.env.SUPABASE_SYNC_ALL_SESSIONS === 'true';
+}
+
 export const store = {
-    async getKnowledgeBases(): Promise<{ knowledgeBaseAr: string; knowledgeBaseEn: string }> {
-        const state = loadStateFromDisk();
+    async resetSession(sessionId = 'default'): Promise<PersistedState> {
+        const fresh = getInitialState();
+        saveState(sessionId, fresh);
+        return fresh;
+    },
+
+    async getKnowledgeBases(
+        sessionId = 'default'
+    ): Promise<{ knowledgeBaseAr: string; knowledgeBaseEn: string }> {
+        const state = loadState(sessionId);
         return {
             knowledgeBaseAr: ensureCleanUtf8(state.knowledgeBaseAr, DEFAULT_KB_AR),
             knowledgeBaseEn: ensureCleanUtf8(state.knowledgeBaseEn, DEFAULT_KB_EN),
         };
     },
 
-    async getKnowledgeBase(lang: 'ar' | 'en'): Promise<string> {
-        const state = loadStateFromDisk();
+    async getKnowledgeBase(lang: 'ar' | 'en', sessionId = 'default'): Promise<string> {
+        const state = loadState(sessionId);
         return lang === 'en'
             ? ensureCleanUtf8(state.knowledgeBaseEn, DEFAULT_KB_EN)
             : ensureCleanUtf8(state.knowledgeBaseAr, DEFAULT_KB_AR);
     },
 
-    async updateKnowledgeBase(lang: 'ar' | 'en', newText: string): Promise<void> {
-        const state = loadStateFromDisk();
+    async updateKnowledgeBase(
+        lang: 'ar' | 'en',
+        newText: string,
+        sessionId = 'default'
+    ): Promise<void> {
+        const state = loadState(sessionId);
         const cleaned = lang === 'ar' ? ensureCleanUtf8(newText, DEFAULT_KB_AR) : newText;
         if (lang === 'en') {
             state.knowledgeBaseEn = cleaned;
         } else {
             state.knowledgeBaseAr = cleaned;
         }
-        saveStateToDisk(state);
+        saveState(sessionId, state);
 
-        const supabase = getSupabaseAdmin();
-        if (supabase) {
-            void supabase
-                .from('knowledge_bases')
-                .upsert(
-                    { lang, content: cleaned, updated_at: new Date().toISOString() },
-                    { onConflict: 'lang' }
-                );
+        if (shouldSyncToSupabase(sessionId)) {
+            const supabase = getSupabaseAdmin();
+            if (supabase) {
+                void supabase
+                    .from('knowledge_bases')
+                    .upsert(
+                        { lang, content: cleaned, updated_at: new Date().toISOString() },
+                        { onConflict: 'lang' }
+                    );
+            }
         }
     },
 
-    async getOrders(): Promise<Order[]> {
-        return loadStateFromDisk().orders;
+    async getOrders(sessionId = 'default'): Promise<Order[]> {
+        return loadState(sessionId).orders;
     },
 
-    async findOrder(orderId: string): Promise<Order | null> {
+    async findOrder(orderId: string, sessionId = 'default'): Promise<Order | null> {
         const cleanId = orderId.trim().toUpperCase();
-        const state = loadStateFromDisk();
+        const state = loadState(sessionId);
         return state.orders.find((o) => o.id.toUpperCase() === cleanId) || null;
     },
 
-    async getTickets(): Promise<Ticket[]> {
-        return loadStateFromDisk().tickets;
+    async getTickets(sessionId = 'default'): Promise<Ticket[]> {
+        return loadState(sessionId).tickets;
     },
 
-    async addTicket(ticket: Omit<Ticket, 'id' | 'createdAt'>): Promise<Ticket> {
-        const state = loadStateFromDisk();
+    async addTicket(
+        ticket: Omit<Ticket, 'id' | 'createdAt'>,
+        sessionId = 'default'
+    ): Promise<Ticket> {
+        const state = loadState(sessionId);
         const id = `TCK-${Math.floor(1000 + Math.random() * 9000)}`;
         const localTicket: Ticket = {
             ...ticket,
@@ -288,63 +345,73 @@ export const store = {
             createdAt: formatTime(),
         };
         state.tickets.unshift(localTicket);
-        saveStateToDisk(state);
+        saveState(sessionId, state);
 
-        const supabase = getSupabaseAdmin();
-        if (supabase) {
-            void supabase.from('tickets').insert({
-                id,
-                customer_name_ar: ticket.customerNameAr,
-                customer_name_en: ticket.customerNameEn,
-                issue_ar: ticket.issueAr,
-                issue_en: ticket.issueEn,
-                priority: ticket.priority,
-            });
+        if (shouldSyncToSupabase(sessionId)) {
+            const supabase = getSupabaseAdmin();
+            if (supabase) {
+                void supabase.from('tickets').insert({
+                    id,
+                    customer_name_ar: ticket.customerNameAr,
+                    customer_name_en: ticket.customerNameEn,
+                    issue_ar: ticket.issueAr,
+                    issue_en: ticket.issueEn,
+                    priority: ticket.priority,
+                });
+            }
         }
 
         return localTicket;
     },
 
-    async getAppointments(): Promise<Appointment[]> {
-        return loadStateFromDisk().appointments;
+    async getAppointments(sessionId = 'default'): Promise<Appointment[]> {
+        return loadState(sessionId).appointments;
     },
 
-    async addAppointment(appt: Omit<Appointment, 'id'>): Promise<Appointment> {
-        const state = loadStateFromDisk();
+    async addAppointment(
+        appt: Omit<Appointment, 'id'>,
+        sessionId = 'default'
+    ): Promise<Appointment> {
+        const state = loadState(sessionId);
         const id = `APT-${Math.floor(100 + Math.random() * 900)}`;
         const localAppt: Appointment = {
             ...appt,
             id,
         };
         state.appointments.unshift(localAppt);
-        saveStateToDisk(state);
+        saveState(sessionId, state);
 
-        const supabase = getSupabaseAdmin();
-        if (supabase) {
-            void supabase.from('appointments').insert({
-                id,
-                customer_name_ar: appt.customerNameAr,
-                customer_name_en: appt.customerNameEn,
-                date_ar: appt.dateAr,
-                date_en: appt.dateEn,
-                topic_ar: appt.topicAr,
-                topic_en: appt.topicEn,
-            });
+        if (shouldSyncToSupabase(sessionId)) {
+            const supabase = getSupabaseAdmin();
+            if (supabase) {
+                void supabase.from('appointments').insert({
+                    id,
+                    customer_name_ar: appt.customerNameAr,
+                    customer_name_en: appt.customerNameEn,
+                    date_ar: appt.dateAr,
+                    date_en: appt.dateEn,
+                    topic_ar: appt.topicAr,
+                    topic_en: appt.topicEn,
+                });
+            }
         }
 
         return localAppt;
     },
 
-    async getApprovals(): Promise<ApprovalRequest[]> {
-        return loadStateFromDisk().approvals;
+    async getApprovals(sessionId = 'default'): Promise<ApprovalRequest[]> {
+        return loadState(sessionId).approvals;
     },
 
-    async requestOrderCancellation(input: {
-        orderId: string;
-        reasonAr: string;
-        reasonEn: string;
-    }): Promise<ApprovalRequest | null> {
-        const state = loadStateFromDisk();
+    async requestOrderCancellation(
+        input: {
+            orderId: string;
+            reasonAr: string;
+            reasonEn: string;
+        },
+        sessionId = 'default'
+    ): Promise<ApprovalRequest | null> {
+        const state = loadState(sessionId);
         const cleanId = input.orderId.trim().toUpperCase();
         const order = state.orders.find((o) => o.id.toUpperCase() === cleanId);
         if (!order) return null;
@@ -363,21 +430,23 @@ export const store = {
             createdAt: formatTime(),
         };
         state.approvals.unshift(localReq);
-        saveStateToDisk(state);
+        saveState(sessionId, state);
 
-        const supabase = getSupabaseAdmin();
-        if (supabase) {
-            void supabase.from('approvals').insert({
-                id,
-                order_id: order.id,
-                customer_name_ar: order.customerNameAr,
-                customer_name_en: order.customerNameEn,
-                action_type_ar: localReq.actionTypeAr,
-                action_type_en: localReq.actionTypeEn,
-                reason_ar: input.reasonAr,
-                reason_en: input.reasonEn,
-                status: 'pending',
-            });
+        if (shouldSyncToSupabase(sessionId)) {
+            const supabase = getSupabaseAdmin();
+            if (supabase) {
+                void supabase.from('approvals').insert({
+                    id,
+                    order_id: order.id,
+                    customer_name_ar: order.customerNameAr,
+                    customer_name_en: order.customerNameEn,
+                    action_type_ar: localReq.actionTypeAr,
+                    action_type_en: localReq.actionTypeEn,
+                    reason_ar: input.reasonAr,
+                    reason_en: input.reasonEn,
+                    status: 'pending',
+                });
+            }
         }
 
         return localReq;
@@ -385,9 +454,10 @@ export const store = {
 
     async resolveApproval(
         approvalId: string,
-        decision: 'approved' | 'rejected'
+        decision: 'approved' | 'rejected',
+        sessionId = 'default'
     ): Promise<ApprovalRequest | null> {
-        const state = loadStateFromDisk();
+        const state = loadState(sessionId);
         const localReq = state.approvals.find((a) => a.id === approvalId);
         if (!localReq) return null;
 
@@ -401,22 +471,24 @@ export const store = {
                 localOrder.statusEn = 'Cancelled';
             }
         }
-        saveStateToDisk(state);
+        saveState(sessionId, state);
 
-        const supabase = getSupabaseAdmin();
-        if (supabase) {
-            void (async () => {
-                await supabase
-                    .from('approvals')
-                    .update({ status: decision })
-                    .eq('id', approvalId);
-                if (decision === 'approved') {
+        if (shouldSyncToSupabase(sessionId)) {
+            const supabase = getSupabaseAdmin();
+            if (supabase) {
+                void (async () => {
                     await supabase
-                        .from('orders')
-                        .update({ status_ar: 'ملغي', status_en: 'Cancelled' })
-                        .eq('id', localReq.orderId);
-                }
-            })();
+                        .from('approvals')
+                        .update({ status: decision })
+                        .eq('id', approvalId);
+                    if (decision === 'approved') {
+                        await supabase
+                            .from('orders')
+                            .update({ status_ar: 'ملغي', status_en: 'Cancelled' })
+                            .eq('id', localReq.orderId);
+                    }
+                })();
+            }
         }
 
         return localReq;

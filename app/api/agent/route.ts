@@ -11,6 +11,12 @@ import {
 import { z } from 'zod';
 import { store } from '@/lib/store';
 import { indexKnowledgeBase, localKeywordSearch } from '@/lib/rag';
+import {
+    checkRateLimit,
+    getClientIdentifier,
+    getRateLimitConfig,
+    getSessionIdFromRequest,
+} from '@/lib/rate-limit';
 
 const CANDIDATE_MODELS = [
     process.env.GEMINI_MODEL,
@@ -30,18 +36,20 @@ const MUTATING_TOOLS = new Set([
 
 let lastWorkingModelIndex = 0;
 
-// 1. جلب بيانات لوحة الإدارة بدون تخزين مؤقت (no-store) لضمان ظهور أحدث البيانات بعد تحديث الصفحة
-export async function GET() {
+// 1. جلب بيانات جلسة المستخدم المعزولة بدون تخزين مؤقت (no-store)
+export async function GET(req: Request) {
+    const sessionId = getSessionIdFromRequest(req);
     const [kbs, orders, tickets, appointments, approvals] = await Promise.all([
-        store.getKnowledgeBases(),
-        store.getOrders(),
-        store.getTickets(),
-        store.getAppointments(),
-        store.getApprovals(),
+        store.getKnowledgeBases(sessionId),
+        store.getOrders(sessionId),
+        store.getTickets(sessionId),
+        store.getAppointments(sessionId),
+        store.getApprovals(sessionId),
     ]);
 
     return Response.json(
         {
+            sessionId,
             knowledgeBaseAr: kbs.knowledgeBaseAr,
             knowledgeBaseEn: kbs.knowledgeBaseEn,
             orders,
@@ -57,24 +65,49 @@ export async function GET() {
     );
 }
 
-// 2. تحديث سياسات المتجر وإعادة فهرسة المتجهات في pgvector
+// 2. تحديث سياسات المتجر للجلسة الحالية مع حماية Rate Limit
 export async function PUT(req: Request) {
+    const sessionId = getSessionIdFromRequest(req);
     const { lang, knowledgeBase } = await req.json();
     const targetLang: 'ar' | 'en' = lang === 'en' ? 'en' : 'ar';
 
-    await store.updateKnowledgeBase(targetLang, knowledgeBase);
+    const cfg = getRateLimitConfig();
+    const rl = checkRateLimit({
+        key: `policy:${getClientIdentifier(req, sessionId)}`,
+        limit: cfg.policyPerHour,
+        windowMs: cfg.windowMs,
+    });
 
-    let chunksCount = 0;
-    try {
-        chunksCount = await indexKnowledgeBase(knowledgeBase, targetLang);
-    } catch (err) {
-        console.warn(
-            '[RAG] Re-indexing skipped (API quota/error):',
-            (err as Error)?.message?.slice(0, 120)
+    if (!rl.allowed) {
+        return Response.json(
+            {
+                error:
+                    targetLang === 'en'
+                        ? `Policy update limit reached. Please try again in ${Math.ceil(rl.retryAfterSeconds / 60)} min.`
+                        : `تم تجاوز الحد المسموح لتعديل السياسات. حاول مرة أخرى بعد ${Math.ceil(rl.retryAfterSeconds / 60)} دقيقة.`,
+            },
+            {
+                status: 429,
+                headers: { 'Retry-After': String(rl.retryAfterSeconds) },
+            }
         );
     }
 
-    const kbs = await store.getKnowledgeBases();
+    await store.updateKnowledgeBase(targetLang, knowledgeBase, sessionId);
+
+    let chunksCount = 0;
+    if (sessionId === 'default') {
+        try {
+            chunksCount = await indexKnowledgeBase(knowledgeBase, targetLang);
+        } catch (err) {
+            console.warn(
+                '[RAG] Re-indexing skipped (API quota/error):',
+                (err as Error)?.message?.slice(0, 120)
+            );
+        }
+    }
+
+    const kbs = await store.getKnowledgeBases(sessionId);
     return Response.json({
         success: true,
         chunksCount,
@@ -83,16 +116,17 @@ export async function PUT(req: Request) {
     });
 }
 
-// 3. معالجة قرار المدير (Human-in-the-Loop) في PostgreSQL
+// 3. معالجة قرار المدير (Human-in-the-Loop) داخل الجلسة المعزولة
 export async function PATCH(req: Request) {
+    const sessionId = getSessionIdFromRequest(req);
     const { approvalId, decision } = await req.json();
     const normalizedDecision =
         decision === 'approved' || decision === 'تمت الموافقة' ? 'approved' : 'rejected';
 
-    const updated = await store.resolveApproval(approvalId, normalizedDecision);
+    const updated = await store.resolveApproval(approvalId, normalizedDecision, sessionId);
     const [orders, approvals] = await Promise.all([
-        store.getOrders(),
-        store.getApprovals(),
+        store.getOrders(sessionId),
+        store.getApprovals(sessionId),
     ]);
 
     return Response.json({
@@ -103,8 +137,19 @@ export async function PATCH(req: Request) {
     });
 }
 
-// محرك احتياطي محلي متصل بـ Supabase إذا انتهت حصة Google API
-async function runLocalFallbackAgent(userText: string, isEn: boolean) {
+// 4. إعادة ضبط الجلسة التجريبية بالكامل بضغطة زر
+export async function DELETE(req: Request) {
+    const sessionId = getSessionIdFromRequest(req);
+    const fresh = await store.resetSession(sessionId);
+    return Response.json({
+        success: true,
+        sessionId,
+        ...fresh,
+    });
+}
+
+// محرك احتياطي محلي معزول لكل جلسة إذا انتهت حصة Google API
+async function runLocalFallbackAgent(userText: string, isEn: boolean, sessionId: string) {
     const text = userText.trim();
     const upper = text.toUpperCase();
     const orderMatch = upper.match(/ORD-\d+/);
@@ -115,7 +160,7 @@ async function runLocalFallbackAgent(userText: string, isEn: boolean) {
 
     if (isCancelIntent && orderMatch) {
         const orderId = orderMatch[0];
-        const existing = await store.findOrder(orderId);
+        const existing = await store.findOrder(orderId, sessionId);
 
         if (!existing) {
             toolEvents.push({
@@ -140,11 +185,14 @@ async function runLocalFallbackAgent(userText: string, isEn: boolean) {
             };
         }
 
-        const approval = await store.requestOrderCancellation({
-            orderId,
-            reasonAr: text,
-            reasonEn: text,
-        });
+        const approval = await store.requestOrderCancellation(
+            {
+                orderId,
+                reasonAr: text,
+                reasonEn: text,
+            },
+            sessionId
+        );
         toolEvents.push({
             toolName: 'requestOrderCancellation',
             input: { orderId, reasonAr: text, reasonEn: text },
@@ -161,7 +209,7 @@ async function runLocalFallbackAgent(userText: string, isEn: boolean) {
 
     if (orderMatch) {
         const orderId = orderMatch[0];
-        const order = await store.findOrder(orderId);
+        const order = await store.findOrder(orderId, sessionId);
         toolEvents.push({
             toolName: 'checkOrderStatus',
             input: { orderId },
@@ -191,14 +239,17 @@ async function runLocalFallbackAgent(userText: string, isEn: boolean) {
         const customerNameAr = nameMatchAr ? nameMatchAr[1] : nameMatchEn ? nameMatchEn[1] : 'وائل';
         const customerNameEn = nameMatchEn ? nameMatchEn[1] : nameMatchAr ? nameMatchAr[1] : 'Wael';
 
-        const appointment = await store.addAppointment({
-            customerNameAr,
-            customerNameEn,
-            dateAr: 'غداً الساعة 11:00 صباحاً',
-            dateEn: 'Tomorrow at 11:00 AM',
-            topicAr: 'صيانة وفحص فني',
-            topicEn: 'Technical Repair & Inspection',
-        });
+        const appointment = await store.addAppointment(
+            {
+                customerNameAr,
+                customerNameEn,
+                dateAr: 'غداً الساعة 11:00 صباحاً',
+                dateEn: 'Tomorrow at 11:00 AM',
+                topicAr: 'صيانة وفحص فني',
+                topicEn: 'Technical Repair & Inspection',
+            },
+            sessionId
+        );
 
         toolEvents.push({
             toolName: 'bookAppointment',
@@ -220,13 +271,16 @@ async function runLocalFallbackAgent(userText: string, isEn: boolean) {
         const customerNameAr = nameMatchAr ? nameMatchAr[1] : nameMatchEn ? nameMatchEn[1] : 'سامر';
         const customerNameEn = nameMatchEn ? nameMatchEn[1] : nameMatchAr ? nameMatchAr[1] : 'Samer';
 
-        const ticket = await store.addTicket({
-            customerNameAr,
-            customerNameEn,
-            issueAr: text,
-            issueEn: text,
-            priority: 'high',
-        });
+        const ticket = await store.addTicket(
+            {
+                customerNameAr,
+                customerNameEn,
+                issueAr: text,
+                issueEn: text,
+                priority: 'high',
+            },
+            sessionId
+        );
 
         toolEvents.push({
             toolName: 'createSupportTicket',
@@ -242,7 +296,7 @@ async function runLocalFallbackAgent(userText: string, isEn: boolean) {
         };
     }
 
-    const policies = await store.getKnowledgeBase(isEn ? 'en' : 'ar');
+    const policies = await store.getKnowledgeBase(isEn ? 'en' : 'ar', sessionId);
     const matches = localKeywordSearch(text, policies, 2);
 
     toolEvents.push({
@@ -260,12 +314,49 @@ async function runLocalFallbackAgent(userText: string, isEn: boolean) {
     };
 }
 
-// 4. محادثة العميل مع الوكيل الذكي
+// 5. محادثة العميل مع الوكيل الذكي مع حماية Rate Limiting وعزل الجلسات
 export async function POST(req: Request) {
-    const { messages, lang }: { messages: UIMessage[]; lang?: 'ar' | 'en' } = await req.json();
+    const body = (await req.json()) as {
+        messages: UIMessage[];
+        lang?: 'ar' | 'en';
+        sessionId?: string;
+    };
+    const { messages, lang } = body;
+    const sessionId =
+        req.headers.get('x-session-id')
+            ? getSessionIdFromRequest(req)
+            : body.sessionId || 'default';
+
     const targetLang: 'ar' | 'en' = lang === 'en' ? 'en' : 'ar';
     const isEn = targetLang === 'en';
-    const activePolicies = await store.getKnowledgeBase(targetLang);
+
+    const cfg = getRateLimitConfig();
+    const rl = checkRateLimit({
+        key: `chat:${getClientIdentifier(req, sessionId)}`,
+        limit: cfg.chatPerHour,
+        windowMs: cfg.windowMs,
+    });
+
+    if (!rl.allowed) {
+        const mins = Math.max(1, Math.ceil(rl.retryAfterSeconds / 60));
+        return Response.json(
+            {
+                error: isEn
+                    ? `Rate limit reached (${cfg.chatPerHour} messages/hour in Live Demo). Please try again in ${mins} min.`
+                    : `وصلت للحد الأقصى للرسائل في النسخة التجريبية (${cfg.chatPerHour} رسالة/ساعة). يرجى المحاولة بعد ${mins} دقيقة.`,
+            },
+            {
+                status: 429,
+                headers: {
+                    'Retry-After': String(rl.retryAfterSeconds),
+                    'X-RateLimit-Limit': String(rl.limit),
+                    'X-RateLimit-Remaining': '0',
+                },
+            }
+        );
+    }
+
+    const activePolicies = await store.getKnowledgeBase(targetLang, sessionId);
 
     const systemPrompt = isEn
         ? `You are a professional customer support and sales agent for FutureTech Store.
@@ -286,7 +377,6 @@ Strict Rules:
 5. إذا واجه العميل مشكلة أو شكوى، استخدم أداة createSupportTicket وأخبره برقم التذكرة.
 6. إذا طلب العميل إلغاء طلب أو استرجاع مبلغه، لا تقم بإلغائه مباشرة، بل استخدم أداة requestOrderCancellation لرفع طلب موافقة للإدارة وأخبر العميل برقم طلب الموافقة.`;
 
-    // الاحتفاظ بالأجزاء النصية عند تحويل سجل المحادثة لتفادي تحذير thoughtSignature في موديلات Gemini 3
     const sanitizedMessages: UIMessage[] = messages
         .map((m) => ({
             ...m,
@@ -322,15 +412,15 @@ Strict Rules:
                         orderId: z.string().describe('Order ID such as ORD-101'),
                     }),
                     execute: async ({ orderId }) => {
-                        const order = await store.findOrder(orderId);
+                        const order = await store.findOrder(orderId, sessionId);
                         const out = order
                             ? { found: true, order }
                             : {
-                                found: false,
-                                message: isEn
-                                    ? `Order ${orderId} was not found.`
-                                    : `لم يتم العثور على طلب برقم ${orderId}`,
-                            };
+                                  found: false,
+                                  message: isEn
+                                      ? `Order ${orderId} was not found.`
+                                      : `لم يتم العثور على طلب برقم ${orderId}`,
+                              };
                         toolEvents.push({ toolName: 'checkOrderStatus', input: { orderId }, output: out });
                         return out;
                     },
@@ -347,7 +437,7 @@ Strict Rules:
                         topicEn: z.string().describe('Appointment topic in English (e.g. Device Repair)'),
                     }),
                     execute: async (input) => {
-                        const appointment = await store.addAppointment(input);
+                        const appointment = await store.addAppointment(input, sessionId);
                         const out = { success: true, appointment };
                         toolEvents.push({ toolName: 'bookAppointment', input, output: out });
                         return out;
@@ -364,7 +454,7 @@ Strict Rules:
                         priority: z.enum(['low', 'medium', 'high']).describe('Priority level based on urgency'),
                     }),
                     execute: async (input) => {
-                        const ticket = await store.addTicket(input);
+                        const ticket = await store.addTicket(input, sessionId);
                         const out = { success: true, ticket };
                         toolEvents.push({ toolName: 'createSupportTicket', input, output: out });
                         return out;
@@ -379,7 +469,7 @@ Strict Rules:
                         reasonEn: z.string().describe('Cancellation reason in English'),
                     }),
                     execute: async (input) => {
-                        const existing = await store.findOrder(input.orderId);
+                        const existing = await store.findOrder(input.orderId, sessionId);
                         if (!existing) {
                             const out = {
                                 success: false,
@@ -401,15 +491,15 @@ Strict Rules:
                             return out;
                         }
 
-                        const approval = await store.requestOrderCancellation(input);
+                        const approval = await store.requestOrderCancellation(input, sessionId);
                         const out = approval
                             ? { success: true, approval }
                             : {
-                                success: false,
-                                message: isEn
-                                    ? `Failed to submit cancellation for ${input.orderId}.`
-                                    : `تعذر رفع طلب إلغاء للطلب ${input.orderId}`,
-                            };
+                                  success: false,
+                                  message: isEn
+                                      ? `Failed to submit cancellation for ${input.orderId}.`
+                                      : `تعذر رفع طلب إلغاء للطلب ${input.orderId}`,
+                              };
                         toolEvents.push({ toolName: 'requestOrderCancellation', input, output: out });
                         return out;
                     },
@@ -424,10 +514,22 @@ Strict Rules:
                 toolEvents.length = 0;
 
                 try {
+                    const isLiteModel = candidateModel.includes('lite');
                     const result = await generateText({
                         model: google(candidateModel),
                         maxRetries: 0,
                         abortSignal: AbortSignal.timeout(9000),
+                        ...(isLiteModel
+                            ? {}
+                            : {
+                                  providerOptions: {
+                                      google: {
+                                          thinkingConfig: {
+                                              thinkingBudget: 0,
+                                          },
+                                      },
+                                  },
+                              }),
                         system: systemPrompt,
                         messages: modelMessages,
                         stopWhen: stepCountIs(5),
@@ -461,7 +563,7 @@ Strict Rules:
                         .map((p) => p.text)
                         .join(' ') || '';
 
-                const fallback = await runLocalFallbackAgent(lastText, isEn);
+                const fallback = await runLocalFallbackAgent(lastText, isEn, sessionId);
                 toolEvents.push(...fallback.toolEvents);
                 finalReplyText = fallback.reply;
             }
@@ -486,5 +588,11 @@ Strict Rules:
         },
     });
 
-    return createUIMessageStreamResponse({ stream });
+    return createUIMessageStreamResponse({
+        stream,
+        headers: {
+            'X-RateLimit-Limit': String(rl.limit),
+            'X-RateLimit-Remaining': String(rl.remaining),
+        },
+    });
 }

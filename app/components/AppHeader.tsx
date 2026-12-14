@@ -1,6 +1,14 @@
 'use client';
 
-import { Sun, Moon, MessageSquare, LayoutDashboard } from 'lucide-react';
+import {
+  Sun,
+  Moon,
+  MessageSquare,
+  LayoutDashboard,
+  RotateCcw,
+  ExternalLink,
+  ShieldCheck,
+} from 'lucide-react';
 import type { Lang, Theme, MobileTab, Dictionary } from '@/lib/i18n';
 
 type Props = {
@@ -14,6 +22,8 @@ type Props = {
   messagesCount: number;
   totalNotifications: number;
   pendingApprovalsCount: number;
+  onResetDemo: () => void;
+  resettingDemo: boolean;
 };
 
 export function AppHeader({
@@ -27,11 +37,13 @@ export function AppHeader({
   messagesCount,
   totalNotifications,
   pendingApprovalsCount,
+  onResetDemo,
+  resettingDemo,
 }: Props) {
   const isDark = theme === 'dark';
 
   const btnSecondary =
-    'inline-flex items-center justify-center gap-1.5 sm:gap-2 text-xs sm:text-sm font-medium px-3 sm:px-3.5 py-2 rounded-md border border-[var(--border-strong)] bg-[var(--bg-elevated)] hover:bg-[var(--bg-muted)] text-[var(--text-primary)] shadow-2xs active:translate-y-[0.5px] transition cursor-pointer';
+    'inline-flex items-center justify-center gap-1.5 sm:gap-2 text-xs sm:text-sm font-medium px-2.5 sm:px-3.5 py-2 rounded-md border border-[var(--border-strong)] bg-[var(--bg-elevated)] hover:bg-[var(--bg-muted)] text-[var(--text-primary)] shadow-2xs active:translate-y-[0.5px] transition cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed';
 
   return (
     <>
@@ -41,20 +53,50 @@ export function AppHeader({
             FT
           </div>
           <div className="min-w-0">
-            <h1 className="font-bold text-sm sm:text-lg text-[var(--text-primary)] leading-tight truncate">
-              {t.appName}
-            </h1>
+            <div className="flex items-center gap-2">
+              <h1 className="font-bold text-sm sm:text-lg text-[var(--text-primary)] leading-tight truncate">
+                {t.appName}
+              </h1>
+              <span className="hidden xl:inline-flex items-center gap-1 text-[11px] font-medium px-2 py-0.5 rounded border border-[var(--border-color)] bg-[var(--bg-page)] text-[var(--text-secondary)] shrink-0">
+                <ShieldCheck className="w-3 h-3 text-emerald-600" />
+                {t.sandboxBadge}
+              </span>
+            </div>
             <p className="hidden sm:block text-xs sm:text-sm text-[var(--text-muted)] truncate">
               {t.appSubtitle}
             </p>
           </div>
         </div>
 
-        <div className="flex items-center gap-1.5 sm:gap-3 shrink-0">
-          <div className="hidden md:flex items-center gap-2 text-xs sm:text-sm font-medium text-[var(--text-secondary)] bg-[var(--bg-page)] px-3 py-1.5 rounded-md border border-[var(--border-color)]">
+        <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
+          <div className="hidden 2xl:flex items-center gap-2 text-xs sm:text-sm font-medium text-[var(--text-secondary)] bg-[var(--bg-page)] px-3 py-1.5 rounded-md border border-[var(--border-color)]">
             <span className="w-2 h-2 rounded-full bg-emerald-600" />
             <span>{t.online}</span>
           </div>
+
+          <button
+            type="button"
+            onClick={onResetDemo}
+            disabled={resettingDemo}
+            className={btnSecondary}
+            title={t.resetDemo}
+          >
+            <RotateCcw className={`w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0 ${resettingDemo ? 'animate-spin' : ''}`} />
+            <span className="hidden md:inline">
+              {resettingDemo ? t.resettingDemo : t.resetDemo}
+            </span>
+          </button>
+
+          <a
+            href="https://github.com/shallahwaewl3/smart-support-ai-agent"
+            target="_blank"
+            rel="noopener noreferrer"
+            className={`${btnSecondary} hidden sm:inline-flex`}
+            title="GitHub Repository"
+          >
+            <span>{t.githubLabel}</span>
+            <ExternalLink className="w-3.5 h-3.5 shrink-0" />
+          </a>
 
           <button
             type="button"
@@ -65,12 +107,12 @@ export function AppHeader({
             {isDark ? (
               <>
                 <Sun className="w-4 h-4 text-amber-400 shrink-0" />
-                <span className="hidden sm:inline">{t.themeLight}</span>
+                <span className="hidden md:inline">{t.themeLight}</span>
               </>
             ) : (
               <>
                 <Moon className="w-4 h-4 text-stone-700 shrink-0" />
-                <span className="hidden sm:inline">{t.themeDark}</span>
+                <span className="hidden md:inline">{t.themeDark}</span>
               </>
             )}
           </button>

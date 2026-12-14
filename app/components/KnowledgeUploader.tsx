@@ -16,6 +16,7 @@ export type UploadResult = {
 
 type Props = {
     lang: 'ar' | 'en';
+    sessionId: string;
     onUploaded: (result: UploadResult) => void;
 };
 
@@ -33,7 +34,7 @@ type FeedbackState =
         textEn: string;
     };
 
-export function KnowledgeUploader({ lang, onUploaded }: Props) {
+export function KnowledgeUploader({ lang, sessionId, onUploaded }: Props) {
     const inputRef = useRef<HTMLInputElement>(null);
     const [uploading, setUploading] = useState(false);
     const [mode, setMode] = useState<'append' | 'replace'>('append');
@@ -79,9 +80,13 @@ export function KnowledgeUploader({ lang, onUploaded }: Props) {
             formData.append('file', file);
             formData.append('lang', lang);
             formData.append('mode', mode);
+            formData.append('sessionId', sessionId);
 
             const res = await fetch('/api/agent/upload', {
                 method: 'POST',
+                headers: {
+                    'x-session-id': sessionId,
+                },
                 body: formData,
             });
 

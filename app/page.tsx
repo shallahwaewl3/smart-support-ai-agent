@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useMemo } from 'react';
 import { useChat } from '@ai-sdk/react';
 import { DefaultChatTransport } from 'ai';
 import { AppHeader } from '@/app/components/AppHeader';
@@ -10,10 +10,18 @@ import { dict, type Lang, type Theme, type MobileTab } from '@/lib/i18n';
 import type { Order, Ticket, Appointment, ApprovalRequest } from '@/lib/store';
 import { DEFAULT_KB_AR, DEFAULT_KB_EN } from '@/lib/store';
 
+function createSessionId(): string {
+  const rand = Math.random().toString(36).slice(2, 10);
+  return `sess_${Date.now().toString(36)}_${rand}`;
+}
+
 export default function SupportAgentDashboard() {
   const [lang, setLang] = useState<Lang>('ar');
   const [theme, setTheme] = useState<Theme>('light');
   const [mobileTab, setMobileTab] = useState<MobileTab>('chat');
+  const [sessionId, setSessionId] = useState<string>('');
+  const [uploaderKey, setUploaderKey] = useState(0);
+  const [resettingDemo, setResettingDemo] = useState(false);
   const [hydrated, setHydrated] = useState(false);
 
   const t = dict[lang];
@@ -29,9 +37,14 @@ export default function SupportAgentDashboard() {
   const [savingPolicy, setSavingPolicy] = useState(false);
   const [savedSuccess, setSavedSuccess] = useState(false);
 
-  const fetchDashboardData = useCallback(async () => {
+  const fetchDashboardData = useCallback(async (activeSid?: string) => {
+    const sid = activeSid || sessionId;
+    if (!sid) return;
     try {
-      const res = await fetch('/api/agent', { cache: 'no-store' });
+      const res = await fetch('/api/agent', {
+        cache: 'no-store',
+        headers: { 'x-session-id': sid },
+      });
       const data = await res.json();
       if (data.knowledgeBaseAr) {
         setKnowledgeBaseAr(
@@ -46,11 +59,20 @@ export default function SupportAgentDashboard() {
     } catch (err) {
       console.error('Failed to fetch dashboard data:', err);
     }
-  }, []);
+  }, [sessionId]);
+
+  const chatTransport = useMemo(
+    () =>
+      new DefaultChatTransport({
+        api: '/api/agent',
+        headers: sessionId ? { 'x-session-id': sessionId } : undefined,
+      }),
+    [sessionId]
+  );
 
   const { messages, setMessages, sendMessage, status, error } = useChat({
     id: `chat-${lang}`,
-    transport: new DefaultChatTransport({ api: '/api/agent' }),
+    transport: chatTransport,
     onFinish: () => {
       void fetchDashboardData();
     },
@@ -66,7 +88,7 @@ export default function SupportAgentDashboard() {
     }
   };
 
-  // استرجاع اللغة والوضع المحفوظين في المتصفح
+  // تهيئة معرف الجلسة المعزولة لكل زائر + استرجاع اللغة والوضع المحفوظين في المتصفح
   useEffect(() => {
     queueMicrotask(() => {
       try {
@@ -74,8 +96,15 @@ export default function SupportAgentDashboard() {
         if (savedLang === 'ar' || savedLang === 'en') setLang(savedLang);
         const savedTheme = localStorage.getItem('ft_theme');
         if (savedTheme === 'light' || savedTheme === 'dark') setTheme(savedTheme);
+
+        let sid = localStorage.getItem('ft_session_id');
+        if (!sid || !/^[a-zA-Z0-9_-]{4,48}$/.test(sid)) {
+          sid = createSessionId();
+          localStorage.setItem('ft_session_id', sid);
+        }
+        setSessionId(sid);
       } catch {
-        // ignore
+        setSessionId(createSessionId());
       } finally {
         setHydrated(true);
       }
@@ -133,8 +162,12 @@ export default function SupportAgentDashboard() {
   }, [theme, hydrated]);
 
   useEffect(() => {
+    if (!sessionId) return;
     let active = true;
-    fetch('/api/agent', { cache: 'no-store' })
+    fetch('/api/agent', {
+      cache: 'no-store',
+      headers: { 'x-session-id': sessionId },
+    })
       .then((res) => res.json())
       .then((data) => {
         if (!active) return;
@@ -153,33 +186,43 @@ export default function SupportAgentDashboard() {
     return () => {
       active = false;
     };
-  }, []);
+  }, [sessionId]);
 
   const handleSavePolicy = async (customText?: string) => {
+    if (!sessionId) return;
     const textToSave = customText ?? activeKnowledgeBase;
     setSavingPolicy(true);
     setSavedSuccess(false);
     try {
-      await fetch('/api/agent', {
+      const res = await fetch('/api/agent', {
         method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'x-session-id': sessionId,
+        },
         body: JSON.stringify({ lang, knowledgeBase: textToSave }),
       });
-      if (customText !== undefined) {
-        setActiveKnowledgeBase(customText);
+      if (res.ok) {
+        if (customText !== undefined) {
+          setActiveKnowledgeBase(customText);
+        }
+        setSavedSuccess(true);
+        setTimeout(() => setSavedSuccess(false), 2500);
       }
-      setSavedSuccess(true);
-      setTimeout(() => setSavedSuccess(false), 2500);
     } finally {
       setSavingPolicy(false);
     }
   };
 
   const handleResolveApproval = async (approvalId: string, decision: 'approved' | 'rejected') => {
+    if (!sessionId) return;
     try {
       const res = await fetch('/api/agent', {
         method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'x-session-id': sessionId,
+        },
         body: JSON.stringify({ approvalId, decision }),
       });
       const data = await res.json();
@@ -190,10 +233,41 @@ export default function SupportAgentDashboard() {
     }
   };
 
+  const handleResetDemo = async () => {
+    if (!sessionId || resettingDemo) return;
+    setResettingDemo(true);
+    try {
+      const res = await fetch('/api/agent', {
+        method: 'DELETE',
+        headers: { 'x-session-id': sessionId },
+      });
+      const data = await res.json();
+      setKnowledgeBaseAr(data.knowledgeBaseAr || DEFAULT_KB_AR);
+      setKnowledgeBaseEn(data.knowledgeBaseEn || DEFAULT_KB_EN);
+      setOrders(data.orders || []);
+      setTickets([]);
+      setAppointments([]);
+      setApprovals([]);
+      setMessages([]);
+      try {
+        localStorage.removeItem('ft_chat_ar');
+        localStorage.removeItem('ft_chat_en');
+        localStorage.removeItem('ft_upload_feedback');
+      } catch {
+        // ignore
+      }
+      setUploaderKey((k) => k + 1);
+    } catch (err) {
+      console.error('Failed to reset demo session:', err);
+    } finally {
+      setResettingDemo(false);
+    }
+  };
+
   const dispatchChatMessage = (text: string) => {
-    if (!text.trim() || isBusy) return;
+    if (!text.trim() || isBusy || !sessionId) return;
     setMobileTab('chat');
-    sendMessage({ text }, { body: { lang } });
+    sendMessage({ text }, { body: { lang, sessionId } });
   };
 
   const handleSend = (e: React.FormEvent) => {
@@ -231,6 +305,8 @@ export default function SupportAgentDashboard() {
         messagesCount={messages.length}
         totalNotifications={totalNotifications}
         pendingApprovalsCount={pendingApprovalsCount}
+        onResetDemo={handleResetDemo}
+        resettingDemo={resettingDemo}
       />
 
       <main className="flex-1 w-full p-3 sm:p-5 lg:p-6 grid grid-cols-1 lg:grid-cols-12 gap-4 sm:gap-5 lg:h-[calc(100dvh-4rem)] lg:overflow-hidden">
@@ -251,6 +327,8 @@ export default function SupportAgentDashboard() {
           lang={lang}
           theme={theme}
           mobileTab={mobileTab}
+          sessionId={sessionId}
+          uploaderKey={uploaderKey}
           t={t}
           orders={orders}
           tickets={tickets}
@@ -262,7 +340,7 @@ export default function SupportAgentDashboard() {
             setKnowledgeBaseAr(res.knowledgeBaseAr);
             setKnowledgeBaseEn(res.knowledgeBaseEn);
           }}
-          onRefresh={fetchDashboardData}
+          onRefresh={() => fetchDashboardData()}
           onResolveApproval={handleResolveApproval}
           onSavePolicy={handleSavePolicy}
           savingPolicy={savingPolicy}

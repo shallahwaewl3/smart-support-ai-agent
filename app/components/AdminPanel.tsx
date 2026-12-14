@@ -10,6 +10,8 @@ type Props = {
   lang: Lang;
   theme: Theme;
   mobileTab: MobileTab;
+  sessionId: string;
+  uploaderKey: number;
   t: Dictionary;
   orders: Order[];
   tickets: Ticket[];
@@ -31,6 +33,8 @@ export function AdminPanel({
   lang,
   theme,
   mobileTab,
+  sessionId,
+  uploaderKey,
   t,
   orders,
   tickets,
@@ -463,7 +467,12 @@ export function AdminPanel({
           </div>
         </div>
 
-        <KnowledgeUploader lang={lang} onUploaded={onUploadedKnowledge} />
+        <KnowledgeUploader
+          key={uploaderKey}
+          lang={lang}
+          sessionId={sessionId}
+          onUploaded={onUploadedKnowledge}
+        />
 
         <textarea
           rows={7}
