@@ -6,7 +6,6 @@ import {
   MessageSquare,
   LayoutDashboard,
   RotateCcw,
-  ExternalLink,
   ShieldCheck,
 } from 'lucide-react';
 import type { Lang, Theme, MobileTab, Dictionary } from '@/lib/i18n';
@@ -86,17 +85,6 @@ export function AppHeader({
               {resettingDemo ? t.resettingDemo : t.resetDemo}
             </span>
           </button>
-
-          <a
-            href="https://github.com/shallahwaewl3/smart-support-ai-agent"
-            target="_blank"
-            rel="noopener noreferrer"
-            className={`${btnSecondary} hidden sm:inline-flex`}
-            title="GitHub Repository"
-          >
-            <span>{t.githubLabel}</span>
-            <ExternalLink className="w-3.5 h-3.5 shrink-0" />
-          </a>
 
           <button
             type="button"
