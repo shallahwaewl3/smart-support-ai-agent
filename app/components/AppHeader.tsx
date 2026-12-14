@@ -6,6 +6,7 @@ import {
   MessageSquare,
   LayoutDashboard,
   RotateCcw,
+  Eraser,
   ShieldCheck,
 } from 'lucide-react';
 import type { Lang, Theme, MobileTab, Dictionary } from '@/lib/i18n';
@@ -18,12 +19,22 @@ type Props = {
   mobileTab: MobileTab;
   setMobileTab: (tab: MobileTab) => void;
   t: Dictionary;
+  storeName: string;
+  isWorkspaceEmpty: boolean;
   messagesCount: number;
   totalNotifications: number;
   pendingApprovalsCount: number;
-  onResetDemo: () => void;
+  onResetWorkspace: (mode: 'empty' | 'demo') => void;
   resettingDemo: boolean;
 };
+
+function getMonogram(name: string): string {
+  const words = name.trim().split(/\s+/).filter(Boolean);
+  if (words.length >= 2) {
+    return (words[0][0] + words[1][0]).toUpperCase();
+  }
+  return (name.trim().slice(0, 2) || 'AI').toUpperCase();
+}
 
 export function AppHeader({
   lang,
@@ -33,10 +44,12 @@ export function AppHeader({
   mobileTab,
   setMobileTab,
   t,
+  storeName,
+  isWorkspaceEmpty,
   messagesCount,
   totalNotifications,
   pendingApprovalsCount,
-  onResetDemo,
+  onResetWorkspace,
   resettingDemo,
 }: Props) {
   const isDark = theme === 'dark';
@@ -44,17 +57,20 @@ export function AppHeader({
   const btnSecondary =
     'inline-flex items-center justify-center gap-1.5 sm:gap-2 text-xs sm:text-sm font-medium px-2.5 sm:px-3.5 py-2 rounded-md border border-[var(--border-strong)] bg-[var(--bg-elevated)] hover:bg-[var(--bg-muted)] text-[var(--text-primary)] shadow-2xs active:translate-y-[0.5px] transition cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed';
 
+  const displayTitle = storeName.trim() || t.appName;
+  const monogram = getMonogram(displayTitle);
+
   return (
     <>
       <header className="w-full bg-[var(--bg-surface)] border-b border-[var(--border-color)] px-3 sm:px-6 lg:px-8 min-h-14 sm:h-16 py-2 sm:py-0 flex items-center justify-between gap-2 shrink-0">
         <div className="flex items-center gap-2.5 sm:gap-3.5 min-w-0">
           <div className="w-9 h-9 sm:w-10 sm:h-10 rounded-md bg-[var(--accent-bg)] text-[var(--accent-text)] flex items-center justify-center font-mono font-bold text-xs sm:text-sm tracking-wider shadow-2xs shrink-0">
-            FT
+            {monogram}
           </div>
           <div className="min-w-0">
             <div className="flex items-center gap-2">
               <h1 className="font-bold text-sm sm:text-lg text-[var(--text-primary)] leading-tight truncate">
-                {t.appName}
+                {displayTitle}
               </h1>
               <span className="hidden xl:inline-flex items-center gap-1 text-[11px] font-medium px-2 py-0.5 rounded border border-[var(--border-color)] bg-[var(--bg-page)] text-[var(--text-secondary)] shrink-0">
                 <ShieldCheck className="w-3 h-3 text-emerald-600" />
@@ -73,18 +89,34 @@ export function AppHeader({
             <span>{t.online}</span>
           </div>
 
-          <button
-            type="button"
-            onClick={onResetDemo}
-            disabled={resettingDemo}
-            className={btnSecondary}
-            title={t.resetDemo}
-          >
-            <RotateCcw className={`w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0 ${resettingDemo ? 'animate-spin' : ''}`} />
-            <span className="hidden md:inline">
-              {resettingDemo ? t.resettingDemo : t.resetDemo}
-            </span>
-          </button>
+          {/* زر بدء متجر فارغ أو استعادة بيانات التجربة */}
+          {isWorkspaceEmpty ? (
+            <button
+              type="button"
+              onClick={() => onResetWorkspace('demo')}
+              disabled={resettingDemo}
+              className={btnSecondary}
+              title={t.loadDemo}
+            >
+              <RotateCcw className={`w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0 ${resettingDemo ? 'animate-spin' : ''}`} />
+              <span className="hidden md:inline">
+                {resettingDemo ? t.resettingDemo : t.loadDemo}
+              </span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => onResetWorkspace('empty')}
+              disabled={resettingDemo}
+              className={btnSecondary}
+              title={t.startFresh}
+            >
+              <Eraser className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
+              <span className="hidden md:inline">
+                {resettingDemo ? t.resettingDemo : t.startFresh}
+              </span>
+            </button>
+          )}
 
           <button
             type="button"

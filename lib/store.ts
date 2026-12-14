@@ -46,6 +46,9 @@ export type ApprovalRequest = {
     createdAt: string;
 };
 
+export const DEFAULT_STORE_NAME_AR = 'مكتب دعم تقنية المستقبل';
+export const DEFAULT_STORE_NAME_EN = 'FutureTech Support Desk';
+
 export const DEFAULT_KB_AR = `
 عن الشركة وساعات العمل:
 متجر تقنية المستقبل (FutureTech Store) متخصص في بيع الحواسيب المحمولة وملحقاتها الأصلية. ساعات العمل الرسمية من الأحد إلى الخميس من 9 صباحاً حتى 6 مساءً، ويوم الجمعة إجازة رسمية.
@@ -96,7 +99,7 @@ function formatTime(isoDate?: string | null): string {
 }
 
 export function ensureCleanUtf8(text: string, fallback: string): string {
-    if (!text) return fallback;
+    if (!text) return text;
     if (/[\uFB50-\uFDFF\uFE70-\uFEFF]{3,}/.test(text)) {
         return fallback;
     }
@@ -154,7 +157,16 @@ const DEFAULT_ORDERS: Order[] = [
     },
 ];
 
-type PersistedState = {
+const STATUS_MAP: Record<Order['statusEn'], Order['statusAr']> = {
+    Processing: 'قيد التجهيز',
+    Shipped: 'تم الشحن',
+    Delivered: 'تم التسليم',
+    Cancelled: 'ملغي',
+};
+
+export type PersistedState = {
+    storeNameAr: string;
+    storeNameEn: string;
     knowledgeBaseAr: string;
     knowledgeBaseEn: string;
     orders: Order[];
@@ -163,8 +175,23 @@ type PersistedState = {
     approvals: ApprovalRequest[];
 };
 
-function getInitialState(): PersistedState {
+function getInitialState(mode: 'demo' | 'empty' = 'demo'): PersistedState {
+    if (mode === 'empty') {
+        return {
+            storeNameAr: 'متجري',
+            storeNameEn: 'My Store',
+            knowledgeBaseAr: '',
+            knowledgeBaseEn: '',
+            orders: [],
+            tickets: [],
+            appointments: [],
+            approvals: [],
+        };
+    }
+
     return {
+        storeNameAr: DEFAULT_STORE_NAME_AR,
+        storeNameEn: DEFAULT_STORE_NAME_EN,
         knowledgeBaseAr: DEFAULT_KB_AR,
         knowledgeBaseEn: DEFAULT_KB_EN,
         orders: DEFAULT_ORDERS.map((o) => ({ ...o })),
@@ -174,18 +201,17 @@ function getInitialState(): PersistedState {
     };
 }
 
-// عزل كامل لكل زائر (Per-Session Sandbox) مع سقف آمن للذاكرة لمنع استهلاك الرام عند دخول عدد كبير من الزوار
 const MAX_CACHED_SESSIONS = 150;
 
 const globalForSessions = global as unknown as {
-    sessionStoresV1?: Map<string, PersistedState>;
+    sessionStoresV2?: Map<string, PersistedState>;
 };
 
 const sessionCache: Map<string, PersistedState> =
-    globalForSessions.sessionStoresV1 || new Map<string, PersistedState>();
+    globalForSessions.sessionStoresV2 || new Map<string, PersistedState>();
 
 if (process.env.NODE_ENV !== 'production') {
-    globalForSessions.sessionStoresV1 = sessionCache;
+    globalForSessions.sessionStoresV2 = sessionCache;
 }
 
 function getSessionsDirPath(path: typeof import('node:path')): string {
@@ -207,7 +233,7 @@ function setSessionCache(sessionId: string, state: PersistedState) {
 
 function loadState(rawSessionId = 'default'): PersistedState {
     const sessionId = sanitizeSessionId(rawSessionId);
-    if (typeof window !== 'undefined') return getInitialState();
+    if (typeof window !== 'undefined') return getInitialState('demo');
 
     const cached = sessionCache.get(sessionId);
     if (cached) return cached;
@@ -222,12 +248,25 @@ function loadState(rawSessionId = 'default'): PersistedState {
             const raw = fs.readFileSync(filePath, 'utf8');
             const parsed = JSON.parse(raw) as Partial<PersistedState>;
             const loaded: PersistedState = {
-                knowledgeBaseAr: ensureCleanUtf8(parsed.knowledgeBaseAr || DEFAULT_KB_AR, DEFAULT_KB_AR),
-                knowledgeBaseEn: ensureCleanUtf8(parsed.knowledgeBaseEn || DEFAULT_KB_EN, DEFAULT_KB_EN),
-                orders:
-                    Array.isArray(parsed.orders) && parsed.orders.length > 0
-                        ? parsed.orders
-                        : DEFAULT_ORDERS.map((o) => ({ ...o })),
+                storeNameAr:
+                    typeof parsed.storeNameAr === 'string' && parsed.storeNameAr.trim()
+                        ? parsed.storeNameAr
+                        : DEFAULT_STORE_NAME_AR,
+                storeNameEn:
+                    typeof parsed.storeNameEn === 'string' && parsed.storeNameEn.trim()
+                        ? parsed.storeNameEn
+                        : DEFAULT_STORE_NAME_EN,
+                knowledgeBaseAr:
+                    typeof parsed.knowledgeBaseAr === 'string'
+                        ? ensureCleanUtf8(parsed.knowledgeBaseAr, DEFAULT_KB_AR)
+                        : DEFAULT_KB_AR,
+                knowledgeBaseEn:
+                    typeof parsed.knowledgeBaseEn === 'string'
+                        ? ensureCleanUtf8(parsed.knowledgeBaseEn, DEFAULT_KB_EN)
+                        : DEFAULT_KB_EN,
+                orders: Array.isArray(parsed.orders)
+                    ? parsed.orders
+                    : DEFAULT_ORDERS.map((o) => ({ ...o })),
                 tickets: Array.isArray(parsed.tickets) ? parsed.tickets : [],
                 appointments: Array.isArray(parsed.appointments) ? parsed.appointments : [],
                 approvals: Array.isArray(parsed.approvals) ? parsed.approvals : [],
@@ -239,7 +278,7 @@ function loadState(rawSessionId = 'default'): PersistedState {
         console.warn('[Store] Failed to load session state:', err);
     }
 
-    const fresh = getInitialState();
+    const fresh = getInitialState('demo');
     setSessionCache(sessionId, fresh);
     return fresh;
 }
@@ -269,10 +308,33 @@ function shouldSyncToSupabase(sessionId: string): boolean {
 }
 
 export const store = {
-    async resetSession(sessionId = 'default'): Promise<PersistedState> {
-        const fresh = getInitialState();
+    async resetSession(sessionId = 'default', mode: 'demo' | 'empty' = 'demo'): Promise<PersistedState> {
+        const fresh = getInitialState(mode);
         saveState(sessionId, fresh);
         return fresh;
+    },
+
+    async getStoreInfo(sessionId = 'default'): Promise<{ storeNameAr: string; storeNameEn: string }> {
+        const state = loadState(sessionId);
+        return {
+            storeNameAr: state.storeNameAr,
+            storeNameEn: state.storeNameEn,
+        };
+    },
+
+    async updateStoreInfo(
+        input: { storeNameAr?: string; storeNameEn?: string },
+        sessionId = 'default'
+    ): Promise<{ storeNameAr: string; storeNameEn: string }> {
+        const state = loadState(sessionId);
+        if (typeof input.storeNameAr === 'string' && input.storeNameAr.trim()) {
+            state.storeNameAr = input.storeNameAr.trim().slice(0, 80);
+        }
+        if (typeof input.storeNameEn === 'string' && input.storeNameEn.trim()) {
+            state.storeNameEn = input.storeNameEn.trim().slice(0, 80);
+        }
+        saveState(sessionId, state);
+        return { storeNameAr: state.storeNameAr, storeNameEn: state.storeNameEn };
     },
 
     async getKnowledgeBases(
@@ -327,6 +389,62 @@ export const store = {
         const cleanId = orderId.trim().toUpperCase();
         const state = loadState(sessionId);
         return state.orders.find((o) => o.id.toUpperCase() === cleanId) || null;
+    },
+
+    async addOrder(
+        input: {
+            id?: string;
+            customerName: string;
+            item: string;
+            statusEn: Order['statusEn'];
+            estimatedDelivery: string;
+        },
+        sessionId = 'default'
+    ): Promise<Order> {
+        const state = loadState(sessionId);
+        const rawId = input.id?.trim().toUpperCase();
+        const id =
+            rawId && /^[A-Z0-9_-]{3,20}$/.test(rawId)
+                ? rawId
+                : `ORD-${Math.floor(200 + Math.random() * 800)}`;
+
+        const statusEn: Order['statusEn'] = STATUS_MAP[input.statusEn] ? input.statusEn : 'Processing';
+        const statusAr: Order['statusAr'] = STATUS_MAP[statusEn];
+
+        const newOrder: Order = {
+            id,
+            customerNameAr: input.customerName.trim().slice(0, 80),
+            customerNameEn: input.customerName.trim().slice(0, 80),
+            itemAr: input.item.trim().slice(0, 120),
+            itemEn: input.item.trim().slice(0, 120),
+            statusAr,
+            statusEn,
+            estimatedDeliveryAr: input.estimatedDelivery.trim().slice(0, 80) || 'خلال 3 أيام عمل',
+            estimatedDeliveryEn: input.estimatedDelivery.trim().slice(0, 80) || 'Within 3 business days',
+        };
+
+        // استبدال إذا كان نفس الرقم موجوداً مسبقاً، وإلا إضافته في أعلى الجدول
+        const existingIdx = state.orders.findIndex((o) => o.id.toUpperCase() === id);
+        if (existingIdx >= 0) {
+            state.orders[existingIdx] = newOrder;
+        } else {
+            state.orders.unshift(newOrder);
+        }
+
+        saveState(sessionId, state);
+        return newOrder;
+    },
+
+    async deleteOrder(orderId: string, sessionId = 'default'): Promise<boolean> {
+        const state = loadState(sessionId);
+        const cleanId = orderId.trim().toUpperCase();
+        const prevLen = state.orders.length;
+        state.orders = state.orders.filter((o) => o.id.toUpperCase() !== cleanId);
+        if (state.orders.length !== prevLen) {
+            saveState(sessionId, state);
+            return true;
+        }
+        return false;
     },
 
     async getTickets(sessionId = 'default'): Promise<Ticket[]> {

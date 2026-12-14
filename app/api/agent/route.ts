@@ -39,7 +39,8 @@ let lastWorkingModelIndex = 0;
 // 1. جلب بيانات جلسة المستخدم المعزولة بدون تخزين مؤقت (no-store)
 export async function GET(req: Request) {
     const sessionId = getSessionIdFromRequest(req);
-    const [kbs, orders, tickets, appointments, approvals] = await Promise.all([
+    const [storeInfo, kbs, orders, tickets, appointments, approvals] = await Promise.all([
+        store.getStoreInfo(sessionId),
         store.getKnowledgeBases(sessionId),
         store.getOrders(sessionId),
         store.getTickets(sessionId),
@@ -50,6 +51,8 @@ export async function GET(req: Request) {
     return Response.json(
         {
             sessionId,
+            storeNameAr: storeInfo.storeNameAr,
+            storeNameEn: storeInfo.storeNameEn,
             knowledgeBaseAr: kbs.knowledgeBaseAr,
             knowledgeBaseEn: kbs.knowledgeBaseEn,
             orders,
@@ -65,11 +68,16 @@ export async function GET(req: Request) {
     );
 }
 
-// 2. تحديث سياسات المتجر للجلسة الحالية مع حماية Rate Limit
+// 2. تحديث سياسات المتجر أو اسم المتجر للجلسة الحالية مع حماية Rate Limit
 export async function PUT(req: Request) {
     const sessionId = getSessionIdFromRequest(req);
-    const { lang, knowledgeBase } = await req.json();
-    const targetLang: 'ar' | 'en' = lang === 'en' ? 'en' : 'ar';
+    const body = (await req.json()) as {
+        lang?: 'ar' | 'en';
+        knowledgeBase?: string;
+        storeNameAr?: string;
+        storeNameEn?: string;
+    };
+    const targetLang: 'ar' | 'en' = body.lang === 'en' ? 'en' : 'ar';
 
     const cfg = getRateLimitConfig();
     const rl = checkRateLimit({
@@ -83,8 +91,8 @@ export async function PUT(req: Request) {
             {
                 error:
                     targetLang === 'en'
-                        ? `Policy update limit reached. Please try again in ${Math.ceil(rl.retryAfterSeconds / 60)} min.`
-                        : `تم تجاوز الحد المسموح لتعديل السياسات. حاول مرة أخرى بعد ${Math.ceil(rl.retryAfterSeconds / 60)} دقيقة.`,
+                        ? `Update limit reached. Please try again in ${Math.ceil(rl.retryAfterSeconds / 60)} min.`
+                        : `تم تجاوز الحد المسموح للتعديلات. حاول مرة أخرى بعد ${Math.ceil(rl.retryAfterSeconds / 60)} دقيقة.`,
             },
             {
                 status: 429,
@@ -93,24 +101,38 @@ export async function PUT(req: Request) {
         );
     }
 
-    await store.updateKnowledgeBase(targetLang, knowledgeBase, sessionId);
+    if (typeof body.storeNameAr === 'string' || typeof body.storeNameEn === 'string') {
+        await store.updateStoreInfo(
+            { storeNameAr: body.storeNameAr, storeNameEn: body.storeNameEn },
+            sessionId
+        );
+    }
 
     let chunksCount = 0;
-    if (sessionId === 'default') {
-        try {
-            chunksCount = await indexKnowledgeBase(knowledgeBase, targetLang);
-        } catch (err) {
-            console.warn(
-                '[RAG] Re-indexing skipped (API quota/error):',
-                (err as Error)?.message?.slice(0, 120)
-            );
+    if (typeof body.knowledgeBase === 'string') {
+        await store.updateKnowledgeBase(targetLang, body.knowledgeBase, sessionId);
+
+        if (sessionId === 'default') {
+            try {
+                chunksCount = await indexKnowledgeBase(body.knowledgeBase, targetLang);
+            } catch (err) {
+                console.warn(
+                    '[RAG] Re-indexing skipped (API quota/error):',
+                    (err as Error)?.message?.slice(0, 120)
+                );
+            }
         }
     }
 
-    const kbs = await store.getKnowledgeBases(sessionId);
+    const [storeInfo, kbs] = await Promise.all([
+        store.getStoreInfo(sessionId),
+        store.getKnowledgeBases(sessionId),
+    ]);
     return Response.json({
         success: true,
         chunksCount,
+        storeNameAr: storeInfo.storeNameAr,
+        storeNameEn: storeInfo.storeNameEn,
         knowledgeBaseAr: kbs.knowledgeBaseAr,
         knowledgeBaseEn: kbs.knowledgeBaseEn,
     });
@@ -137,13 +159,16 @@ export async function PATCH(req: Request) {
     });
 }
 
-// 4. إعادة ضبط الجلسة التجريبية بالكامل بضغطة زر
+// 4. إعادة ضبط الجلسة (بدء متجر فارغ mode=empty أو استعادة بيانات التجربة mode=demo)
 export async function DELETE(req: Request) {
     const sessionId = getSessionIdFromRequest(req);
-    const fresh = await store.resetSession(sessionId);
+    const url = new URL(req.url);
+    const mode = url.searchParams.get('mode') === 'empty' ? 'empty' : 'demo';
+    const fresh = await store.resetSession(sessionId, mode);
     return Response.json({
         success: true,
         sessionId,
+        mode,
         ...fresh,
     });
 }
@@ -356,10 +381,14 @@ export async function POST(req: Request) {
         );
     }
 
-    const activePolicies = await store.getKnowledgeBase(targetLang, sessionId);
+    const [activePolicies, storeInfo] = await Promise.all([
+        store.getKnowledgeBase(targetLang, sessionId),
+        store.getStoreInfo(sessionId),
+    ]);
+    const activeStoreName = isEn ? storeInfo.storeNameEn : storeInfo.storeNameAr;
 
     const systemPrompt = isEn
-        ? `You are a professional customer support and sales agent for FutureTech Store.
+        ? `You are a professional customer support and sales agent for ${activeStoreName}.
 Strict Rules:
 1. You MUST reply strictly in English only. Do not use any Arabic words.
 2. For any question about store policies, returns, shipping, warranty, working hours, or product prices/specs, ALWAYS call searchKnowledgeBase first and answer strictly based on the returned chunks. If the answer is not in the results, say so clearly and never invent details.
@@ -368,7 +397,7 @@ Strict Rules:
 5. If the customer reports a problem, damaged item, delay, or complaint, call createSupportTicket and share the ticket ID with them.
 6. If the customer asks to cancel an order or request a refund, do NOT cancel it directly; call requestOrderCancellation to submit an approval request to management and share the approval ID.
 7. Keep responses polite, natural, and concise.`
-        : `أنت موظف خدمة عملاء ومبيعات محترف في متجر تقنية المستقبل.
+        : `أنت موظف خدمة عملاء ومبيعات محترف في ${activeStoreName}.
 قواعد العمل الصارمة:
 1. أجب باللغة العربية فقط بشكل مهذب ومختصر.
 2. لأي سؤال يتعلق بسياسات المتجر، الشحن، الاسترجاع، الضمان، ساعات العمل، أو أسعار ومواصفات المنتجات: يجب عليك دائماً استدعاء أداة searchKnowledgeBase أولاً، والإجابة حصراً من المقاطع المسترجعة. إذا لم تجد المعلومة في النتائج أخبر العميل بوضوح ولا تخترع أي تفاصيل.

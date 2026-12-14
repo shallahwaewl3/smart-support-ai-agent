@@ -5,10 +5,15 @@ import { useChat } from '@ai-sdk/react';
 import { DefaultChatTransport } from 'ai';
 import { AppHeader } from '@/app/components/AppHeader';
 import { ChatPanel } from '@/app/components/ChatPanel';
-import { AdminPanel } from '@/app/components/AdminPanel';
+import { AdminPanel, type NewOrderPayload } from '@/app/components/AdminPanel';
 import { dict, type Lang, type Theme, type MobileTab } from '@/lib/i18n';
 import type { Order, Ticket, Appointment, ApprovalRequest } from '@/lib/store';
-import { DEFAULT_KB_AR, DEFAULT_KB_EN } from '@/lib/store';
+import {
+  DEFAULT_KB_AR,
+  DEFAULT_KB_EN,
+  DEFAULT_STORE_NAME_AR,
+  DEFAULT_STORE_NAME_EN,
+} from '@/lib/store';
 
 function createSessionId(): string {
   const rand = Math.random().toString(36).slice(2, 10);
@@ -28,6 +33,10 @@ export default function SupportAgentDashboard() {
   const isRtl = lang === 'ar';
 
   const [input, setInput] = useState('');
+  const [storeNameAr, setStoreNameAr] = useState(DEFAULT_STORE_NAME_AR);
+  const [storeNameEn, setStoreNameEn] = useState(DEFAULT_STORE_NAME_EN);
+  const [savingStoreName, setSavingStoreName] = useState(false);
+  const [savedStoreNameSuccess, setSavedStoreNameSuccess] = useState(false);
   const [knowledgeBaseAr, setKnowledgeBaseAr] = useState(DEFAULT_KB_AR);
   const [knowledgeBaseEn, setKnowledgeBaseEn] = useState(DEFAULT_KB_EN);
   const [orders, setOrders] = useState<Order[]>([]);
@@ -36,6 +45,15 @@ export default function SupportAgentDashboard() {
   const [approvals, setApprovals] = useState<ApprovalRequest[]>([]);
   const [savingPolicy, setSavingPolicy] = useState(false);
   const [savedSuccess, setSavedSuccess] = useState(false);
+
+  const activeStoreName = lang === 'en' ? storeNameEn : storeNameAr;
+  const setActiveStoreName = (val: string) => {
+    if (lang === 'en') {
+      setStoreNameEn(val);
+    } else {
+      setStoreNameAr(val);
+    }
+  };
 
   const fetchDashboardData = useCallback(async (activeSid?: string) => {
     const sid = activeSid || sessionId;
@@ -46,12 +64,14 @@ export default function SupportAgentDashboard() {
         headers: { 'x-session-id': sid },
       });
       const data = await res.json();
-      if (data.knowledgeBaseAr) {
+      if (typeof data.storeNameAr === 'string') setStoreNameAr(data.storeNameAr);
+      if (typeof data.storeNameEn === 'string') setStoreNameEn(data.storeNameEn);
+      if (typeof data.knowledgeBaseAr === 'string') {
         setKnowledgeBaseAr(
           /(?:Ø.|Ù.){3,}/.test(data.knowledgeBaseAr) ? DEFAULT_KB_AR : data.knowledgeBaseAr
         );
       }
-      if (data.knowledgeBaseEn) setKnowledgeBaseEn(data.knowledgeBaseEn);
+      if (typeof data.knowledgeBaseEn === 'string') setKnowledgeBaseEn(data.knowledgeBaseEn);
       setOrders(data.orders || []);
       setTickets(data.tickets || []);
       setAppointments(data.appointments || []);
@@ -88,7 +108,6 @@ export default function SupportAgentDashboard() {
     }
   };
 
-  // تهيئة معرف الجلسة المعزولة لكل زائر + استرجاع اللغة والوضع المحفوظين في المتصفح
   useEffect(() => {
     queueMicrotask(() => {
       try {
@@ -111,7 +130,6 @@ export default function SupportAgentDashboard() {
     });
   }, []);
 
-  // استرجاع سجل الشات لكل لغة
   useEffect(() => {
     if (!hydrated) return;
     queueMicrotask(() => {
@@ -129,7 +147,6 @@ export default function SupportAgentDashboard() {
     });
   }, [lang, hydrated, setMessages]);
 
-  // حفظ رسائل الشات تلقائياً
   useEffect(() => {
     if (!hydrated) return;
     try {
@@ -143,13 +160,13 @@ export default function SupportAgentDashboard() {
     if (!hydrated) return;
     document.documentElement.lang = lang;
     document.documentElement.dir = isRtl ? 'rtl' : 'ltr';
-    document.title = t.appName;
+    document.title = activeStoreName || t.appName;
     try {
       localStorage.setItem('ft_lang', lang);
     } catch {
       // ignore
     }
-  }, [lang, isRtl, t.appName, hydrated]);
+  }, [lang, isRtl, activeStoreName, t.appName, hydrated]);
 
   useEffect(() => {
     if (!hydrated) return;
@@ -171,12 +188,14 @@ export default function SupportAgentDashboard() {
       .then((res) => res.json())
       .then((data) => {
         if (!active) return;
-        if (data.knowledgeBaseAr) {
+        if (typeof data.storeNameAr === 'string') setStoreNameAr(data.storeNameAr);
+        if (typeof data.storeNameEn === 'string') setStoreNameEn(data.storeNameEn);
+        if (typeof data.knowledgeBaseAr === 'string') {
           setKnowledgeBaseAr(
             /(?:Ø.|Ù.){3,}/.test(data.knowledgeBaseAr) ? DEFAULT_KB_AR : data.knowledgeBaseAr
           );
         }
-        if (data.knowledgeBaseEn) setKnowledgeBaseEn(data.knowledgeBaseEn);
+        if (typeof data.knowledgeBaseEn === 'string') setKnowledgeBaseEn(data.knowledgeBaseEn);
         setOrders(data.orders || []);
         setTickets(data.tickets || []);
         setAppointments(data.appointments || []);
@@ -187,6 +206,32 @@ export default function SupportAgentDashboard() {
       active = false;
     };
   }, [sessionId]);
+
+  const handleSaveStoreName = async () => {
+    if (!sessionId || !activeStoreName.trim()) return;
+    setSavingStoreName(true);
+    setSavedStoreNameSuccess(false);
+    try {
+      const payload =
+        lang === 'en'
+          ? { lang, storeNameEn: storeNameEn.trim() }
+          : { lang, storeNameAr: storeNameAr.trim() };
+      const res = await fetch('/api/agent', {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-session-id': sessionId,
+        },
+        body: JSON.stringify(payload),
+      });
+      if (res.ok) {
+        setSavedStoreNameSuccess(true);
+        setTimeout(() => setSavedStoreNameSuccess(false), 2500);
+      }
+    } finally {
+      setSavingStoreName(false);
+    }
+  };
 
   const handleSavePolicy = async (customText?: string) => {
     if (!sessionId) return;
@@ -214,6 +259,43 @@ export default function SupportAgentDashboard() {
     }
   };
 
+  const handleAddOrder = async (payload: NewOrderPayload): Promise<boolean> => {
+    if (!sessionId) return false;
+    try {
+      const res = await fetch('/api/agent/orders', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-session-id': sessionId,
+        },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (res.ok && data.orders) {
+        setOrders(data.orders);
+        return true;
+      }
+      return false;
+    } catch (err) {
+      console.error('Failed to add order:', err);
+      return false;
+    }
+  };
+
+  const handleDeleteOrder = async (orderId: string) => {
+    if (!sessionId) return;
+    try {
+      const res = await fetch(`/api/agent/orders?id=${encodeURIComponent(orderId)}`, {
+        method: 'DELETE',
+        headers: { 'x-session-id': sessionId },
+      });
+      const data = await res.json();
+      if (data.orders) setOrders(data.orders);
+    } catch (err) {
+      console.error('Failed to delete order:', err);
+    }
+  };
+
   const handleResolveApproval = async (approvalId: string, decision: 'approved' | 'rejected') => {
     if (!sessionId) return;
     try {
@@ -233,17 +315,19 @@ export default function SupportAgentDashboard() {
     }
   };
 
-  const handleResetDemo = async () => {
+  const handleResetWorkspace = async (mode: 'empty' | 'demo') => {
     if (!sessionId || resettingDemo) return;
     setResettingDemo(true);
     try {
-      const res = await fetch('/api/agent', {
+      const res = await fetch(`/api/agent?mode=${mode}`, {
         method: 'DELETE',
         headers: { 'x-session-id': sessionId },
       });
       const data = await res.json();
-      setKnowledgeBaseAr(data.knowledgeBaseAr || DEFAULT_KB_AR);
-      setKnowledgeBaseEn(data.knowledgeBaseEn || DEFAULT_KB_EN);
+      setStoreNameAr(data.storeNameAr ?? DEFAULT_STORE_NAME_AR);
+      setStoreNameEn(data.storeNameEn ?? DEFAULT_STORE_NAME_EN);
+      setKnowledgeBaseAr(data.knowledgeBaseAr ?? '');
+      setKnowledgeBaseEn(data.knowledgeBaseEn ?? '');
       setOrders(data.orders || []);
       setTickets([]);
       setAppointments([]);
@@ -258,7 +342,7 @@ export default function SupportAgentDashboard() {
       }
       setUploaderKey((k) => k + 1);
     } catch (err) {
-      console.error('Failed to reset demo session:', err);
+      console.error('Failed to reset workspace:', err);
     } finally {
       setResettingDemo(false);
     }
@@ -288,6 +372,8 @@ export default function SupportAgentDashboard() {
 
   const pendingApprovalsCount = approvals.filter((a) => a.status === 'pending').length;
   const totalNotifications = pendingApprovalsCount + tickets.length + appointments.length;
+  const isWorkspaceEmpty =
+    orders.length === 0 && !knowledgeBaseAr.trim() && !knowledgeBaseEn.trim();
 
   return (
     <div
@@ -302,10 +388,12 @@ export default function SupportAgentDashboard() {
         mobileTab={mobileTab}
         setMobileTab={setMobileTab}
         t={t}
+        storeName={activeStoreName}
+        isWorkspaceEmpty={isWorkspaceEmpty}
         messagesCount={messages.length}
         totalNotifications={totalNotifications}
         pendingApprovalsCount={pendingApprovalsCount}
-        onResetDemo={handleResetDemo}
+        onResetWorkspace={handleResetWorkspace}
         resettingDemo={resettingDemo}
       />
 
@@ -330,6 +418,11 @@ export default function SupportAgentDashboard() {
           sessionId={sessionId}
           uploaderKey={uploaderKey}
           t={t}
+          storeName={activeStoreName}
+          setStoreName={setActiveStoreName}
+          onSaveStoreName={handleSaveStoreName}
+          savingStoreName={savingStoreName}
+          savedStoreNameSuccess={savedStoreNameSuccess}
           orders={orders}
           tickets={tickets}
           appointments={appointments}
@@ -352,6 +445,9 @@ export default function SupportAgentDashboard() {
                 : `What is the status of order ${orderId}?`
             )
           }
+          onAddOrder={handleAddOrder}
+          onDeleteOrder={handleDeleteOrder}
+          onLoadDemo={() => handleResetWorkspace('demo')}
           isBusy={isBusy}
         />
       </main>

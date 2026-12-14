@@ -1,10 +1,19 @@
 'use client';
 
-import { RotateCcw, Check, X, ArrowUpRight } from 'lucide-react';
+import { useState } from 'react';
+import { RotateCcw, Check, X, ArrowUpRight, Plus, Trash2, Store } from 'lucide-react';
 import { KnowledgeUploader, type UploadResult } from '@/app/components/KnowledgeUploader';
 import type { Order, Ticket, Appointment, ApprovalRequest } from '@/lib/store';
 import { DEFAULT_KB_AR, DEFAULT_KB_EN } from '@/lib/store';
 import type { Lang, Theme, MobileTab, Dictionary } from '@/lib/i18n';
+
+export type NewOrderPayload = {
+  id?: string;
+  customerName: string;
+  item: string;
+  statusEn: Order['statusEn'];
+  estimatedDelivery: string;
+};
 
 type Props = {
   lang: Lang;
@@ -13,6 +22,11 @@ type Props = {
   sessionId: string;
   uploaderKey: number;
   t: Dictionary;
+  storeName: string;
+  setStoreName: (val: string) => void;
+  onSaveStoreName: () => void;
+  savingStoreName: boolean;
+  savedStoreNameSuccess: boolean;
   orders: Order[];
   tickets: Ticket[];
   appointments: Appointment[];
@@ -26,6 +40,9 @@ type Props = {
   savingPolicy: boolean;
   savedSuccess: boolean;
   onInquireOrder: (orderId: string) => void;
+  onAddOrder: (payload: NewOrderPayload) => Promise<boolean>;
+  onDeleteOrder: (orderId: string) => void;
+  onLoadDemo: () => void;
   isBusy: boolean;
 };
 
@@ -36,6 +53,11 @@ export function AdminPanel({
   sessionId,
   uploaderKey,
   t,
+  storeName,
+  setStoreName,
+  onSaveStoreName,
+  savingStoreName,
+  savedStoreNameSuccess,
   orders,
   tickets,
   appointments,
@@ -49,16 +71,55 @@ export function AdminPanel({
   savingPolicy,
   savedSuccess,
   onInquireOrder,
+  onAddOrder,
+  onDeleteOrder,
+  onLoadDemo,
   isBusy,
 }: Props) {
   const isRtl = lang === 'ar';
   const isDark = theme === 'dark';
+
+  const [showAddOrder, setShowAddOrder] = useState(false);
+  const [newOrderId, setNewOrderId] = useState('');
+  const [newCustomer, setNewCustomer] = useState('');
+  const [newItem, setNewItem] = useState('');
+  const [newStatus, setNewStatus] = useState<Order['statusEn']>('Processing');
+  const [newDelivery, setNewDelivery] = useState('');
+  const [addingOrder, setAddingOrder] = useState(false);
 
   const btnSecondary =
     'inline-flex items-center justify-center gap-1.5 sm:gap-2 text-xs sm:text-sm font-medium px-3 sm:px-3.5 py-2 rounded-md border border-[var(--border-strong)] bg-[var(--bg-elevated)] hover:bg-[var(--bg-muted)] text-[var(--text-primary)] shadow-2xs active:translate-y-[0.5px] transition cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed';
 
   const btnPrimary =
     'inline-flex items-center justify-center gap-1.5 sm:gap-2 text-xs sm:text-sm font-semibold px-4 sm:px-5 py-2 sm:py-2.5 rounded-md bg-[var(--accent-bg)] hover:bg-[var(--accent-hover)] text-[var(--accent-text)] shadow-xs active:translate-y-[0.5px] transition cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed';
+
+  const inputClass =
+    'w-full bg-[var(--bg-elevated)] border border-[var(--border-strong)] rounded-md px-3 py-2 text-xs sm:text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--text-primary)] transition';
+
+  const handleOrderSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newCustomer.trim() || !newItem.trim() || addingOrder) return;
+    setAddingOrder(true);
+    try {
+      const ok = await onAddOrder({
+        id: newOrderId.trim() || undefined,
+        customerName: newCustomer.trim(),
+        item: newItem.trim(),
+        statusEn: newStatus,
+        estimatedDelivery: newDelivery.trim(),
+      });
+      if (ok) {
+        setNewOrderId('');
+        setNewCustomer('');
+        setNewItem('');
+        setNewDelivery('');
+        setNewStatus('Processing');
+        setShowAddOrder(false);
+      }
+    } finally {
+      setAddingOrder(false);
+    }
+  };
 
   const formatPriority = (p: Ticket['priority']) => {
     if (p === 'high') {
@@ -233,7 +294,7 @@ export function AdminPanel({
         )}
       </div>
 
-      {/* 1. سجل الطلبات */}
+      {/* 1. سجل الطلبات + إضافة وحذف طلبات العميل */}
       <div className="bg-[var(--bg-surface)] border border-[var(--border-color)] rounded-lg overflow-hidden shadow-2xs shrink-0">
         <div className="px-4 sm:px-5 py-3.5 border-b border-[var(--border-color)] flex flex-wrap items-center justify-between gap-2">
           <div>
@@ -242,105 +303,219 @@ export function AdminPanel({
             </h3>
             <p className="text-xs sm:text-sm text-[var(--text-muted)]">{t.ordersSectionHint}</p>
           </div>
-          <button type="button" onClick={onRefresh} className={btnSecondary}>
-            <RotateCcw className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
-            <span>{t.refresh}</span>
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setShowAddOrder((v) => !v)}
+              className={showAddOrder ? btnSecondary : btnPrimary}
+            >
+              {showAddOrder ? (
+                <>
+                  <X className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
+                  <span>{t.cancelAddOrder}</span>
+                </>
+              ) : (
+                <>
+                  <Plus className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
+                  <span>{t.addOrderBtn}</span>
+                </>
+              )}
+            </button>
+            <button type="button" onClick={onRefresh} className={btnSecondary} title={t.refresh}>
+              <RotateCcw className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
+              <span className="hidden sm:inline">{t.refresh}</span>
+            </button>
+          </div>
         </div>
 
-        {/* بطاقات الموبايل */}
-        <div className="sm:hidden divide-y divide-[var(--border-color)]">
-          {orders.map((o) => {
-            const statusBadge = formatOrderStatus(o);
-            return (
-              <div key={o.id} className="p-3.5 space-y-2.5 bg-[var(--bg-surface)]">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-mono font-bold text-sm text-[var(--text-primary)]">{o.id}</span>
-                  <span
-                    className={`inline-block px-2.5 py-0.5 rounded-md border text-xs font-semibold ${statusBadge.style}`}
-                  >
-                    {statusBadge.label}
-                  </span>
-                </div>
-                <div className="text-sm font-semibold text-[var(--text-primary)]">
-                  {lang === 'ar' ? o.itemAr : o.itemEn}
-                </div>
-                <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--text-secondary)]">
-                  <span>
-                    {t.colCustomer}: {lang === 'ar' ? o.customerNameAr : o.customerNameEn}
-                  </span>
-                  <span className="text-[var(--text-muted)]">
-                    {lang === 'ar' ? o.estimatedDeliveryAr : o.estimatedDeliveryEn}
-                  </span>
-                </div>
-                <div className="pt-1">
-                  <button
-                    type="button"
-                    disabled={isBusy}
-                    onClick={() => onInquireOrder(o.id)}
-                    className={`${btnSecondary} w-full`}
-                  >
-                    <span>{t.askInChat}</span>
-                    <ArrowUpRight className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              </div>
-            );
-          })}
-        </div>
+        {/* نموذج إضافة طلب جديد */}
+        {showAddOrder && (
+          <form
+            onSubmit={handleOrderSubmit}
+            className="p-4 bg-[var(--bg-page)]/70 border-b border-[var(--border-color)] space-y-3"
+          >
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+              <input
+                value={newOrderId}
+                onChange={(e) => setNewOrderId(e.target.value)}
+                placeholder={t.orderIdPlaceholder}
+                className={`${inputClass} font-mono`}
+              />
+              <input
+                required
+                value={newCustomer}
+                onChange={(e) => setNewCustomer(e.target.value)}
+                placeholder={t.customerPlaceholder}
+                className={inputClass}
+              />
+              <input
+                required
+                value={newItem}
+                onChange={(e) => setNewItem(e.target.value)}
+                placeholder={t.itemPlaceholder}
+                className={inputClass}
+              />
+              <select
+                value={newStatus}
+                onChange={(e) => setNewStatus(e.target.value as Order['statusEn'])}
+                className={`${inputClass} cursor-pointer`}
+              >
+                <option value="Processing">{t.statusProcessing}</option>
+                <option value="Shipped">{t.statusShipped}</option>
+                <option value="Delivered">{t.statusDelivered}</option>
+                <option value="Cancelled">{t.statusCancelled}</option>
+              </select>
+              <input
+                value={newDelivery}
+                onChange={(e) => setNewDelivery(e.target.value)}
+                placeholder={t.deliveryPlaceholder}
+                className={inputClass}
+              />
+              <button
+                type="submit"
+                disabled={addingOrder || !newCustomer.trim() || !newItem.trim()}
+                className={btnPrimary}
+              >
+                <Plus className="w-4 h-4" />
+                <span>{t.saveOrderBtn}</span>
+              </button>
+            </div>
+          </form>
+        )}
 
-        {/* جدول التابلت والديسكتوب */}
-        <div className="hidden sm:block overflow-x-auto">
-          <table className="w-full text-sm" dir={isRtl ? 'rtl' : 'ltr'}>
-            <thead className="bg-[var(--bg-page)]/70 border-b border-[var(--border-color)] text-[var(--text-secondary)]">
-              <tr>
-                <th className={`py-3 px-4 font-semibold ${isRtl ? 'text-right' : 'text-left'}`}>{t.colOrderId}</th>
-                <th className={`py-3 px-4 font-semibold ${isRtl ? 'text-right' : 'text-left'}`}>{t.colCustomer}</th>
-                <th className={`py-3 px-4 font-semibold ${isRtl ? 'text-right' : 'text-left'}`}>{t.colItem}</th>
-                <th className={`py-3 px-4 font-semibold ${isRtl ? 'text-right' : 'text-left'}`}>{t.colStatus}</th>
-                <th className={`py-3 px-4 font-semibold ${isRtl ? 'text-right' : 'text-left'}`}>{t.colDelivery}</th>
-                <th className={`py-3 px-4 font-semibold ${isRtl ? 'text-left' : 'text-right'}`}>{t.colAction}</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-[var(--border-color)]">
+        {orders.length === 0 ? (
+          <div className="p-6 text-center space-y-3">
+            <p className="text-xs sm:text-sm text-[var(--text-muted)]">{t.noOrders}</p>
+            <div className="flex flex-wrap items-center justify-center gap-2">
+              <button
+                type="button"
+                onClick={() => setShowAddOrder(true)}
+                className={btnPrimary}
+              >
+                <Plus className="w-4 h-4" />
+                <span>{t.addOrderBtn}</span>
+              </button>
+              <button type="button" onClick={onLoadDemo} className={btnSecondary}>
+                <RotateCcw className="w-4 h-4" />
+                <span>{t.loadDemo}</span>
+              </button>
+            </div>
+          </div>
+        ) : (
+          <>
+            {/* بطاقات الموبايل */}
+            <div className="sm:hidden divide-y divide-[var(--border-color)]">
               {orders.map((o) => {
                 const statusBadge = formatOrderStatus(o);
                 return (
-                  <tr key={o.id} className="hover:bg-[var(--bg-elevated)] transition-colors">
-                    <td className="py-3.5 px-4 font-mono font-bold text-[var(--text-primary)] whitespace-nowrap">
-                      {o.id}
-                    </td>
-                    <td className="py-3.5 px-4 text-[var(--text-secondary)] font-medium whitespace-nowrap">
-                      {lang === 'ar' ? o.customerNameAr : o.customerNameEn}
-                    </td>
-                    <td className="py-3.5 px-4 text-[var(--text-primary)] font-medium">
-                      {lang === 'ar' ? o.itemAr : o.itemEn}
-                    </td>
-                    <td className="py-3.5 px-4 whitespace-nowrap">
-                      <span className={`inline-block px-2.5 py-1 rounded-md border text-xs font-semibold ${statusBadge.style}`}>
+                  <div key={o.id} className="p-3.5 space-y-2.5 bg-[var(--bg-surface)]">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-mono font-bold text-sm text-[var(--text-primary)]">{o.id}</span>
+                      <span
+                        className={`inline-block px-2.5 py-0.5 rounded-md border text-xs font-semibold ${statusBadge.style}`}
+                      >
                         {statusBadge.label}
                       </span>
-                    </td>
-                    <td className="py-3.5 px-4 text-[var(--text-muted)] whitespace-nowrap">
-                      {lang === 'ar' ? o.estimatedDeliveryAr : o.estimatedDeliveryEn}
-                    </td>
-                    <td className={`py-3.5 px-4 whitespace-nowrap ${isRtl ? 'text-left' : 'text-right'}`}>
+                    </div>
+                    <div className="text-sm font-semibold text-[var(--text-primary)]">
+                      {lang === 'ar' ? o.itemAr : o.itemEn}
+                    </div>
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--text-secondary)]">
+                      <span>
+                        {t.colCustomer}: {lang === 'ar' ? o.customerNameAr : o.customerNameEn}
+                      </span>
+                      <span className="text-[var(--text-muted)]">
+                        {lang === 'ar' ? o.estimatedDeliveryAr : o.estimatedDeliveryEn}
+                      </span>
+                    </div>
+                    <div className="pt-1 flex items-center gap-2">
                       <button
                         type="button"
                         disabled={isBusy}
                         onClick={() => onInquireOrder(o.id)}
-                        className={btnSecondary}
+                        className={`${btnSecondary} flex-1`}
                       >
                         <span>{t.askInChat}</span>
                         <ArrowUpRight className="w-3.5 h-3.5" />
                       </button>
-                    </td>
-                  </tr>
+                      <button
+                        type="button"
+                        onClick={() => onDeleteOrder(o.id)}
+                        title={t.deleteOrderTitle}
+                        className={btnSecondary}
+                      >
+                        <Trash2 className="w-3.5 h-3.5 text-red-500" />
+                      </button>
+                    </div>
+                  </div>
                 );
               })}
-            </tbody>
-          </table>
-        </div>
+            </div>
+
+            {/* جدول التابلت والديسكتوب */}
+            <div className="hidden sm:block overflow-x-auto">
+              <table className="w-full text-sm" dir={isRtl ? 'rtl' : 'ltr'}>
+                <thead className="bg-[var(--bg-page)]/70 border-b border-[var(--border-color)] text-[var(--text-secondary)]">
+                  <tr>
+                    <th className={`py-3 px-4 font-semibold ${isRtl ? 'text-right' : 'text-left'}`}>{t.colOrderId}</th>
+                    <th className={`py-3 px-4 font-semibold ${isRtl ? 'text-right' : 'text-left'}`}>{t.colCustomer}</th>
+                    <th className={`py-3 px-4 font-semibold ${isRtl ? 'text-right' : 'text-left'}`}>{t.colItem}</th>
+                    <th className={`py-3 px-4 font-semibold ${isRtl ? 'text-right' : 'text-left'}`}>{t.colStatus}</th>
+                    <th className={`py-3 px-4 font-semibold ${isRtl ? 'text-right' : 'text-left'}`}>{t.colDelivery}</th>
+                    <th className={`py-3 px-4 font-semibold ${isRtl ? 'text-left' : 'text-right'}`}>{t.colAction}</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[var(--border-color)]">
+                  {orders.map((o) => {
+                    const statusBadge = formatOrderStatus(o);
+                    return (
+                      <tr key={o.id} className="hover:bg-[var(--bg-elevated)] transition-colors">
+                        <td className="py-3.5 px-4 font-mono font-bold text-[var(--text-primary)] whitespace-nowrap">
+                          {o.id}
+                        </td>
+                        <td className="py-3.5 px-4 text-[var(--text-secondary)] font-medium whitespace-nowrap">
+                          {lang === 'ar' ? o.customerNameAr : o.customerNameEn}
+                        </td>
+                        <td className="py-3.5 px-4 text-[var(--text-primary)] font-medium">
+                          {lang === 'ar' ? o.itemAr : o.itemEn}
+                        </td>
+                        <td className="py-3.5 px-4 whitespace-nowrap">
+                          <span className={`inline-block px-2.5 py-1 rounded-md border text-xs font-semibold ${statusBadge.style}`}>
+                            {statusBadge.label}
+                          </span>
+                        </td>
+                        <td className="py-3.5 px-4 text-[var(--text-muted)] whitespace-nowrap">
+                          {lang === 'ar' ? o.estimatedDeliveryAr : o.estimatedDeliveryEn}
+                        </td>
+                        <td className={`py-3.5 px-4 whitespace-nowrap ${isRtl ? 'text-left' : 'text-right'}`}>
+                          <div className={`inline-flex items-center gap-1.5 ${isRtl ? 'justify-end' : 'justify-start'}`}>
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => onInquireOrder(o.id)}
+                              className={btnSecondary}
+                            >
+                              <span>{t.askInChat}</span>
+                              <ArrowUpRight className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => onDeleteOrder(o.id)}
+                              title={t.deleteOrderTitle}
+                              className="inline-flex items-center justify-center p-2 rounded-md border border-[var(--border-strong)] bg-[var(--bg-elevated)] hover:bg-red-500/10 hover:border-red-400 text-[var(--text-muted)] hover:text-red-500 transition cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </>
+        )}
       </div>
 
       {/* 2. التذاكر والمواعيد */}
@@ -434,7 +609,7 @@ export function AdminPanel({
         </div>
       </div>
 
-      {/* 3. محرر سياسات الشركة + رفع ملفات RAG */}
+      {/* 3. إعدادات اسم المتجر + محرر سياسات الشركة + رفع ملفات RAG */}
       <div className="bg-[var(--bg-surface)] border border-[var(--border-color)] rounded-lg p-4 sm:p-5 space-y-4 shadow-2xs shrink-0">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-[var(--border-color)] pb-3.5">
           <div>
@@ -467,6 +642,29 @@ export function AdminPanel({
           </div>
         </div>
 
+        {/* تخصيص اسم الشركة / المتجر */}
+        <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 p-3 rounded-md border border-[var(--border-color)] bg-[var(--bg-page)]/50">
+          <div className="flex items-center gap-2 text-xs sm:text-sm font-semibold text-[var(--text-secondary)] shrink-0">
+            <Store className="w-4 h-4 text-[var(--text-muted)]" />
+            <span>{t.storeNameLabel}:</span>
+          </div>
+          <input
+            value={storeName}
+            onChange={(e) => setStoreName(e.target.value)}
+            placeholder={t.storeNamePlaceholder}
+            className={`${inputClass} flex-1`}
+          />
+          <button
+            type="button"
+            disabled={savingStoreName || !storeName.trim()}
+            onClick={onSaveStoreName}
+            className={`${btnSecondary} shrink-0`}
+          >
+            {savedStoreNameSuccess && <Check className="w-3.5 h-3.5 text-emerald-600" />}
+            <span>{savedStoreNameSuccess ? t.savedStoreName : t.saveStoreName}</span>
+          </button>
+        </div>
+
         <KnowledgeUploader
           key={uploaderKey}
           lang={lang}
@@ -478,7 +676,8 @@ export function AdminPanel({
           rows={7}
           value={activeKnowledgeBase}
           onChange={(e) => setActiveKnowledgeBase(e.target.value)}
-          className="w-full min-h-[210px] resize-y bg-[var(--bg-elevated)] border border-[var(--border-strong)] rounded-md p-3.5 sm:p-4 text-sm sm:text-base leading-8 text-[var(--text-primary)] focus:outline-none focus:border-[var(--text-primary)] transition"
+          placeholder={t.policySectionDesc}
+          className="w-full min-h-[210px] resize-y bg-[var(--bg-elevated)] border border-[var(--border-strong)] rounded-md p-3.5 sm:p-4 text-sm sm:text-base leading-8 text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--text-primary)] transition"
         />
       </div>
     </section>
